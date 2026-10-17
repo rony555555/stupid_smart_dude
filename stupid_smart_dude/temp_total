@@ -15,8 +15,7 @@ static bool dudeTimerActive = false;
 static uint32_t dudeTimerEndMs = 0;
 static int32_t dudeTimerStepsTo90 = 0;
 
-const char* WIFI_SSID = "Yadin";
-const char* WIFI_PASS = "54005400";
+#include "secrets.h"
 
 IPAddress local_IP(10, 100, 102, 101);  // static IP you want for the ESP32
 IPAddress gateway(10, 100, 102, 1);     // usually your router's IP

@@ -3,3 +3,6 @@
 *.gsheet
 *.gdraw
 *.gform
+.pio/
+stupid_smart_dude/secrets.h
+build/

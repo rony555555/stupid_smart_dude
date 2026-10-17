@@ -1,121 +1,130 @@
 #include "data.h"
-#include <WiFi.h>
-#include <time.h>
 
-DataManager Data;  // Global instance
+DataManager Data;
 
-// Constructor
-DataManager::DataManager() {
+bool DataManager::fail(const char* message) {
+    error = message;
+    Serial.printf("Schedule storage: %s\n", message);
+    return false;
 }
 
-// Initialize Preferences and load existing schedules
-void DataManager::begin() {
-    prefs.begin("data_store", false);
-    loadSchedules();
+bool DataManager::begin() {
+    ready = false;
+    schedules.clear();
+    if (!prefs.begin("data_store", false)) return fail("Cannot open schedule storage");
+    ready = loadSchedules();
+    return ready;
 }
 
-// --- Schedule serialization ---
-String DataManager::serializeSchedule(const ScheduleItem& item) {
-    // Format: "06:00,30,1"
-    return item.timeOfDay + "," + String(item.duration) + "," + String(item.enabled ? 1 : 0);
+bool DataManager::makeSchedule(const String& time, uint16_t duration, bool enabled, ScheduleItem& item) {
+    uint16_t minutes;
+    if (!Validation::timeOfDay(time.c_str(), minutes) || !Validation::duration(duration)) {
+        return fail("Invalid time or duration");
+    }
+    char normalized[6];
+    snprintf(normalized, sizeof(normalized), "%02u:%02u", minutes / 60, minutes % 60);
+    item = {normalized, duration, enabled};
+    return true;
 }
 
-ScheduleItem DataManager::deserializeSchedule(const String& data) {
-    ScheduleItem item;
+bool DataManager::parseSchedule(const String& data, ScheduleItem& item) {
     int first = data.indexOf(',');
     int second = data.indexOf(',', first + 1);
-
-    item.timeOfDay = data.substring(0, first);
-    item.duration = data.substring(first + 1, second).toInt();
-    item.enabled = (data.substring(second + 1).toInt() == 1);
-    return item;
-}
-
-// --- Save and Load ---
-void DataManager::saveSchedules() {
-    prefs.clear();  // Clear old data
-    prefs.putInt("count", schedules.size());
-    for (int i = 0; i < schedules.size(); i++) {
-        String key = makeScheduleKey(i);
-        prefs.putString(key.c_str(), serializeSchedule(schedules[i]));
+    if (first < 0 || second < 0 || data.indexOf(',', second + 1) >= 0) return fail("Corrupt saved schedule");
+    uint32_t duration;
+    String enabled = data.substring(second + 1);
+    if ((enabled != "0" && enabled != "1") ||
+        !Validation::unsignedNumber(data.substring(first + 1, second).c_str(), Validation::MAX_DURATION, duration)) {
+        return fail("Corrupt saved schedule");
     }
+    return makeSchedule(data.substring(0, first), duration, enabled == "1", item);
 }
 
-void DataManager::loadSchedules() {
-    schedules.clear();
-    int count = prefs.getInt("count", 0);
-    for (int i = 0; i < count; i++) {
-        String key = makeScheduleKey(i);
-        String saved = prefs.getString(key.c_str(), "");
-        if (saved.length() > 0)
-            schedules.push_back(deserializeSchedule(saved));
+bool DataManager::loadSchedules() {
+    std::vector<ScheduleItem> loaded;
+    if (prefs.isKey("schedules_v1")) {
+        String saved = prefs.getString("schedules_v1", "");
+        if (!saved.startsWith("v1\n") || saved.length() > 1024) return fail("Invalid schedule snapshot");
+        int start = 3;
+        while (start < static_cast<int>(saved.length())) {
+            int end = saved.indexOf('\n', start);
+            ScheduleItem item;
+            if (end < 0 || loaded.size() >= Validation::MAX_SCHEDULES) return fail("Invalid schedule snapshot");
+            if (!parseSchedule(saved.substring(start, end), item)) return false;
+            loaded.push_back(item);
+            start = end + 1;
+        }
+    } else {
+        int count = prefs.getInt("count", 0);
+        if (count < 0 || count > static_cast<int>(Validation::MAX_SCHEDULES)) return fail("Invalid legacy schedule count");
+        for (int i = 0; i < count; ++i) {
+            ScheduleItem item;
+            String key = "s" + String(i);
+            if (!parseSchedule(prefs.getString(key.c_str(), ""), item)) return false;
+            loaded.push_back(item);
+        }
     }
+    schedules = loaded;
+    error = "";
+    return true;
 }
 
-// --- Schedule management ---
-static String normalizeTimeString(const String& t) {
-    int h = 0, m = 0;
-    if (sscanf(t.c_str(), "%d:%d", &h, &m) == 2) {
-        char buf[6];
-        snprintf(buf, sizeof(buf), "%02d:%02d", h, m);
-        return String(buf);
+bool DataManager::saveSchedules(const std::vector<ScheduleItem>& next) {
+    if (!ready) return fail("Storage unavailable; saved data has not been overwritten");
+    if (next.size() > Validation::MAX_SCHEDULES) return fail("Maximum 32 schedules");
+    String snapshot = "v1\n";
+    for (const auto& item : next) {
+        snapshot += item.timeOfDay + "," + String(item.duration) + "," + (item.enabled ? "1\n" : "0\n");
     }
-    // fallback if parse fails
-    return t;
+    // One NVS value commits the whole list; legacy keys remain available for recovery.
+    if (prefs.putString("schedules_v1", snapshot) != snapshot.length()) return fail("Failed to save schedules");
+    schedules = next;
+    ++revision;
+    error = "";
+    return true;
 }
 
-void DataManager::addSchedule(String timeOfDay, uint16_t duration, bool enabled) {
-    ScheduleItem item = {normalizeTimeString(timeOfDay), duration, enabled};
-    schedules.push_back(item);
-    saveSchedules();
+bool DataManager::addSchedule(String timeOfDay, uint16_t duration, bool enabled) {
+    ScheduleItem item;
+    if (!makeSchedule(timeOfDay, duration, enabled, item)) return false;
+    auto next = schedules;
+    next.push_back(item);
+    return saveSchedules(next);
 }
 
-void DataManager::updateSchedule(int index, String timeOfDay, uint16_t duration, bool enabled) {
-    if (!isValidScheduleIndex(index)) return;
-    schedules[index] = {normalizeTimeString(timeOfDay), duration, enabled};
-    saveSchedules();
+bool DataManager::updateSchedule(int index, String timeOfDay, uint16_t duration, bool enabled) {
+    if (!isValidScheduleIndex(index)) return fail("Schedule no longer exists");
+    ScheduleItem item;
+    if (!makeSchedule(timeOfDay, duration, enabled, item)) return false;
+    auto next = schedules;
+    next[index] = item;
+    return saveSchedules(next);
 }
 
-void DataManager::removeSchedule(int index) {
-    if (!isValidScheduleIndex(index)) return;
-    schedules.erase(schedules.begin() + index);
-    saveSchedules();
+bool DataManager::removeSchedule(int index) {
+    if (!isValidScheduleIndex(index)) return fail("Schedule no longer exists");
+    auto next = schedules;
+    next.erase(next.begin() + index);
+    return saveSchedules(next);
 }
 
-ScheduleItem DataManager::getSchedule(int index) {
+ScheduleItem DataManager::getSchedule(int index) const {
     if (!isValidScheduleIndex(index)) {
+        Serial.println("Invalid schedule read");
         return {"00:00", 0, false};
     }
     return schedules[index];
 }
 
-int DataManager::getScheduleCount() {
-    return schedules.size();
-}
+int DataManager::getScheduleCount() const { return static_cast<int>(schedules.size()); }
 
 bool DataManager::isValidScheduleIndex(int index) const {
-    return index >= 0 && index < (int)schedules.size();
+    return index >= 0 && index < getScheduleCount();
 }
 
-String DataManager::makeScheduleKey(int index) const {
-    // All schedule entries use keys "s0", "s1", "s2", ...
-    return "s" + String(index);
-}
-
-void DataManager::printAllSchedules() {
-    Serial.println("=== Saved Schedules ===");
-    if (schedules.empty()) {
-        Serial.println("No schedules stored.");
-        return;
+void DataManager::printAllSchedules() const {
+    for (int i = 0; i < getScheduleCount(); ++i) {
+        const auto& item = schedules[i];
+        Serial.printf("[%d] %s, %u minutes, %s\n", i, item.timeOfDay.c_str(), item.duration, item.enabled ? "enabled" : "disabled");
     }
-
-    for (int i = 0; i < schedules.size(); i++) {
-        ScheduleItem s = schedules[i];
-        Serial.printf("[%d] Time: %s | Duration: %d | Enabled: %s\n",
-                      i,
-                      s.timeOfDay.c_str(),
-                      s.duration,
-                      s.enabled ? "true" : "false");
-    }
-    Serial.println("========================\n");
 }

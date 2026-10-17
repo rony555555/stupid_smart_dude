@@ -1,345 +1,359 @@
 #include <WiFi.h>
+#include <ArduinoOTA.h>
+#include <ESPmDNS.h>
 #include <Adafruit_NeoPixel.h>
+#include <esp_system.h>
 #include "src/data/data.h"
 #include "src/timeManager/timeManager.h"
 #include "src/motor/motor.h"
+#include "src/control/timer.h"
+#include "src/web/web.h"
+#include "src/web/form.h"
 
-#define SERVO_PIN 17
-#define SERVO_EN_PIN 20  // HIGH=enable, LOW=disable
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#include "secrets.example.h"
+#endif
 
-#define SERVO_MIN_US 1350
-// #define SERVO_MIN_US 500
-#define SERVO_MID_US 1500
-// #define SERVO_MAX_US 2500
-#define SERVO_MAX_US 1650
+constexpr uint8_t SERVO_PIN = 17;
+constexpr uint8_t SERVO_EN_PIN = 20;
+constexpr uint16_t SERVO_MIN_US = 1350;
+constexpr uint16_t SERVO_MID_US = 1500;
+constexpr uint16_t SERVO_MAX_US = 1650;
+constexpr char HOSTNAME[] = "stupid-smart-dude";
 
-#define DUDE_MOVE_MS 1300
+Control::Timer dudeTimer;
+Control::ScheduleClock scheduleClock;
+Adafruit_NeoPixel pixel(1, 48, NEO_GRB + NEO_KHZ800);
+String bootId;
+bool configured = false;
+bool otaStarted = false;
+bool webStarted = false;
+bool mdnsStarted = false;
+String deviceError;
 
-using namespace Motor;
-static bool dudeTimerActive = false;
-static uint32_t dudeTimerEndMs = 0;
-
-const char* WIFI_SSID = "Yadin";
-const char* WIFI_PASS = "54005400";
-
-IPAddress local_IP(10, 100, 102, 101);  // static IP you want for the ESP32
-IPAddress gateway(10, 100, 102, 1);     // usually your router's IP
-IPAddress subnet(255, 255, 255, 0);
-IPAddress primaryDNS(10, 100, 102, 22);  // optional
-IPAddress secondaryDNS(10, 100, 102, 1);
-
-// const uint16_t PORT = 8000;
-// WiFiServer server(PORT);
-
-#define RGB_PIN 48    // as in OceanLabz example
-#define NUM_PIXELS 1  // only one onboard LED
-#define TIME_OK_BLINK_INTERVAL_MS 5000
-
-Adafruit_NeoPixel pixel(NUM_PIXELS, RGB_PIN, NEO_GRB + NEO_KHZ800);
-
-void initRgbLed() {
-    pixel.begin();
-    pixel.setBrightness(100);  // 0–255, tweak if it's too bright
-    pixel.clear();
-    pixel.show();
-}
-
-void setRgbColor(uint8_t r, uint8_t g, uint8_t b) {
-    pixel.setPixelColor(0, pixel.Color(r, g, b));
-    pixel.show();
-}
-
-void rgbOff() {
-    pixel.clear();
-    pixel.show();
-}
-
-void blinkColor(uint8_t r, uint8_t g, uint8_t b, uint16_t onMs, uint16_t offMs) {
-    setRgbColor(r, g, b);
-    delay(onMs);
-    rgbOff();
-    delay(offMs);
-}
-
-void indicateMinuteTick() {
-    // 1 small blue blink
-    blinkColor(0, 0, 20, 80, 40);  // blue
-}
-
-void indicateTimeOk() {
-    // 1 small green blink
-    blinkColor(0, 5, 0, 80, 40);  // blue
-}
-
-void serviceTimeValidBlink() {
-    static uint32_t lastBlinkMs = 0;
-
-    if (!Time.isTimeValid()) return;
-
-    uint32_t now = millis();
-    if (now - lastBlinkMs < TIME_OK_BLINK_INTERVAL_MS) return;
-    lastBlinkMs = now;
-
-    // weak green blink
-    indicateTimeOk();
-}
-
-void setDudeTimer(uint16_t duration) {
-    if (duration > 120) {
-        Serial.println("invalid duration");
-        return;
-    }
-
-    // If a timer is already running, gracefully cancel it by returning home first.
-    if (dudeTimerActive) {
-        uint32_t now = millis();
-        int32_t remainingMs = (int32_t)(dudeTimerEndMs - now);
-        if (remainingMs < 0) remainingMs = 0;
-        uint32_t requestedMs = (uint32_t)duration * 60UL * 1000UL;
-
-        if (requestedMs > (uint32_t)remainingMs) {
-            dudeTimerEndMs = now + requestedMs;
-            Serial.printf(
-                "Dude timer extended: remaining %lu ms, new %lu ms\n",
-                (unsigned long)remainingMs,
-                (unsigned long)requestedMs);
-        } else {
-            Serial.println("Dude timer already running with longer remaining time — ignoring");
-        }
-        return;
-    }
-
-    Motor::enable();
-    delay(1000);
-    Motor::ccw();
-    delay(DUDE_MOVE_MS);
-    Motor::stop();
-    Motor::stop();
-
-    // Duration is in minutes.
-    const uint32_t durationMs = (uint32_t)duration * 60UL * 1000UL;
-    dudeTimerEndMs = millis() + durationMs;
-    dudeTimerActive = true;
-    Serial.printf("Dude timer started: %u min (return at +%lu ms)\n",
-                  duration, (unsigned long)durationMs);
+String version(uint32_t revision) {
+    return bootId + "-" + String(revision);
 }
 
 void serviceDudeTimer() {
-    if (!dudeTimerActive) return;
-
-    // Motor::stop();
-    // Handle millis() wrap by using signed subtraction.
-    if ((int32_t)(millis() - dudeTimerEndMs) < 0) return;
-
-    Serial.println("Dude timer finished — returning home");
-    Motor::cw();
-    delay(DUDE_MOVE_MS + 100);
-    Motor::stop();
-    Motor::stop();
-    delay(1000);
-    Motor::disable();
-    dudeTimerActive = false;
+    Control::Action action = dudeTimer.tick(millis());
+    bool ok = true;
+    switch (action) {
+        case Control::Action::Enable: ok = Motor::enable(); break;
+        case Control::Action::Outward: ok = Motor::ccw(); break;
+        case Control::Action::Stop: ok = Motor::stop(); break;
+        case Control::Action::Homeward: ok = Motor::cw(); break;
+        case Control::Action::Disable: Motor::disable(); break;
+        default: break;
+    }
+    if (!ok) {
+        dudeTimer.fail();
+        deviceError = "Motor PWM failed; output disabled. Check hardware before restarting.";
+    }
+    if (action != Control::Action::None) Serial.printf("Timer state: %s\n", dudeTimer.state());
 }
 
-void startWiFiOnce() {
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-    Serial.printf("Connecting to WiFi: %s\n", WIFI_SSID);
-
-    uint32_t start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 5000) {
-        delay(250);
-        Serial.print(".");
+String nextSchedule(time_t now) {
+    if (!now || !Data.isReady()) return "null";
+    time_t next = 0;
+    int nextIndex = -1;
+    for (int i = 0; i < Data.getScheduleCount(); ++i) {
+        ScheduleItem item = Data.getSchedule(i);
+        if (!item.enabled) continue;
+        uint16_t minute;
+        if (!Validation::timeOfDay(item.timeOfDay.c_str(), minute)) continue;
+        for (int day = 0; day < 3; ++day) {
+            struct tm local;
+            localtime_r(&now, &local);
+            local.tm_mday += day;
+            local.tm_hour = minute / 60;
+            local.tm_min = minute % 60;
+            local.tm_sec = 0;
+            local.tm_isdst = -1;
+            time_t candidate = mktime(&local);
+            if (candidate <= now || local.tm_hour != minute / 60 || local.tm_min != minute % 60 ||
+                !scheduleClock.isFuture(local.tm_year, local.tm_yday, minute)) continue;
+            if (!next || candidate < next) {
+                next = candidate;
+                nextIndex = i;
+            }
+            break;
+        }
     }
+    if (nextIndex < 0) return "null";
+    struct tm local;
+    localtime_r(&next, &local);
+    char display[32];
+    strftime(display, sizeof(display), "%a %d %b, %H:%M", &local);
+    return "{\"label\":" + jsonString(display) + ",\"duration\":" +
+        String(Data.getSchedule(nextIndex).duration) + "}";
+}
 
-    Serial.println();
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.print("WiFi connected. IP: ");
-        Serial.println(WiFi.localIP());
+String statusJson() {
+    time_t now = Time.getTime();
+    char clock[32] = "";
+    char endsAt[24] = "";
+    if (now) {
+        struct tm local;
+        localtime_r(&now, &local);
+        strftime(clock, sizeof(clock), "%Y-%m-%d %H:%M:%S", &local);
+        if (dudeTimer.phase == Control::Phase::Active) {
+            time_t end = now + (dudeTimer.remainingMs(millis()) + 999) / 1000;
+            localtime_r(&end, &local);
+            strftime(endsAt, sizeof(endsAt), "%H:%M:%S", &local);
+        }
+    }
+    String response;
+    response.reserve(4096);
+    response = "{\"state\":" + jsonString(dudeTimer.state());
+    response += ",\"timerRevision\":" + jsonString(version(dudeTimer.revision));
+    response += ",\"scheduleRevision\":" + jsonString(version(Data.getRevision()));
+    response += ",\"remainingSeconds\":" + String((dudeTimer.remainingMs(millis()) + 999) / 1000);
+    response += ",\"epoch\":" + String(static_cast<long long>(now));
+    response += ",\"clock\":" + jsonString(clock);
+    response += ",\"endsAt\":" + jsonString(endsAt);
+    response += ",\"timezone\":" + jsonString(Time.getTimezone());
+    response += ",\"lastSync\":" + String(static_cast<long long>(Time.getLastSyncEpoch()));
+    response += ",\"timeError\":" + jsonString(Time.getError());
+    response += ",\"storageReady\":" + String(Data.isReady() ? "true" : "false");
+    response += ",\"storageError\":" + jsonString(Data.getError());
+    response += ",\"deviceError\":" + jsonString(deviceError);
+    response += ",\"ip\":" + jsonString(WiFi.localIP().toString());
+    response += ",\"rssi\":" + String(WiFi.RSSI());
+    response += ",\"uptimeSeconds\":" + String(millis() / 1000);
+    response += ",\"otaReady\":" + String(otaStarted ? "true" : "false");
+    response += ",\"nextSchedule\":" + nextSchedule(now);
+    response += ",\"schedules\":[";
+    for (int i = 0; i < Data.getScheduleCount(); ++i) {
+        ScheduleItem item = Data.getSchedule(i);
+        if (i) response += ',';
+        response += "{\"index\":" + String(i) + ",\"time\":" + jsonString(item.timeOfDay);
+        response += ",\"duration\":" + String(item.duration);
+        response += ",\"enabled\":" + String(item.enabled ? "true" : "false") + "}";
+    }
+    return response + "]}";
+}
+
+void handleApi(WebRequest& request) {
+    if (!request.post) {
+        if (strcmp(request.path, "/api/status") == 0) request.response = statusJson();
+        else webError(request, "404 Not Found", "Unknown API route");
+        return;
+    }
+    Form form;
+    if (!form.parse(request.body) || !form.get("revision")) {
+        webError(request, "400 Bad Request", "Invalid fields or missing revision");
+        return;
+    }
+    bool start = strcmp(request.path, "/api/timer/start") == 0;
+    bool cancel = strcmp(request.path, "/api/timer/cancel") == 0;
+    bool add = strcmp(request.path, "/api/schedules/add") == 0;
+    bool update = strcmp(request.path, "/api/schedules/update") == 0;
+    bool remove = strcmp(request.path, "/api/schedules/delete") == 0;
+    if (!start && !cancel && !add && !update && !remove) {
+        webError(request, "404 Not Found", "Unknown API route");
+        return;
+    }
+    String current = version(start || cancel ? dudeTimer.revision : Data.getRevision());
+    if (current != form.get("revision")) {
+        webError(request, "409 Conflict", "Device state changed. Refresh and review before trying again.");
+        return;
+    }
+    uint32_t duration = 0;
+    if ((start || add || update) &&
+        (!Validation::unsignedNumber(form.get("duration"), Validation::MAX_DURATION, duration) ||
+         !Validation::duration(duration))) {
+        webError(request, "400 Bad Request", "Duration must be a whole number from 1 to 120");
+        return;
+    }
+    if (start || cancel) {
+        if (form.size() != (start ? 2U : 1U)) {
+            webError(request, "400 Bad Request", "Unexpected fields");
+            return;
+        }
+        Control::Result result = start ? dudeTimer.start(duration, millis()) : dudeTimer.cancel(millis());
+        serviceDudeTimer();
+        if (result == Control::Result::Fault || dudeTimer.phase == Control::Phase::Fault) {
+            webError(request, "503 Service Unavailable", "Motor fault; check hardware before restarting");
+        } else if (result == Control::Result::Busy) {
+            webError(request, "409 Conflict", "Motor is moving. Wait until it finishes before sending another command.");
+        } else {
+            const char* outcome = result == Control::Result::Unchanged ? "unchanged" :
+                result == Control::Result::Extended ? "extended" :
+                result == Control::Result::Cancelled ? "cancelled" : "started";
+            request.response = "{\"result\":" + jsonString(outcome) + "}";
+        }
+        return;
+    }
+    if (!Data.isReady()) {
+        webError(request, "503 Service Unavailable", Data.getError());
+        return;
+    }
+    if (form.size() != (add ? 4U : update ? 5U : 2U)) {
+        webError(request, "400 Bad Request", "Unexpected fields");
+        return;
+    }
+    uint32_t index = 0;
+    if ((update || remove) && (!Validation::unsignedNumber(form.get("index"), Validation::MAX_SCHEDULES - 1, index) ||
+                              !Data.isValidScheduleIndex(index))) {
+        webError(request, "400 Bad Request", "Invalid schedule index");
+        return;
+    }
+    bool saved;
+    if (remove) {
+        saved = Data.removeSchedule(index);
     } else {
-        Serial.println("WiFi not found, connect timeout");
+        uint16_t minute;
+        const char* time = form.get("time");
+        const char* enabled = form.get("enabled");
+        if (!Validation::timeOfDay(time, minute) || !enabled || (strcmp(enabled, "0") && strcmp(enabled, "1"))) {
+            webError(request, "400 Bad Request", "Use a valid HH:MM time and enabled=0 or enabled=1");
+            return;
+        }
+        if (add && Data.getScheduleCount() >= static_cast<int>(Validation::MAX_SCHEDULES)) {
+            webError(request, "400 Bad Request", "Maximum 32 schedules");
+            return;
+        }
+        saved = add ? Data.addSchedule(time, duration, enabled[0] == '1') :
+            Data.updateSchedule(index, time, duration, enabled[0] == '1');
+    }
+    if (saved) request.response = "{\"result\":\"saved\"}";
+    else webError(request, "500 Internal Server Error", Data.getError());
+}
+
+void checkAndRunSchedules() {
+    time_t now = Time.getTime();
+    if (!now || !Data.isReady()) return;
+    struct tm local;
+    localtime_r(&now, &local);
+    int minute = local.tm_hour * 60 + local.tm_min;
+    if (!scheduleClock.advance(local.tm_year, local.tm_yday, minute)) return;
+    uint16_t duration = 0;
+    for (int i = 0; i < Data.getScheduleCount(); ++i) {
+        ScheduleItem item = Data.getSchedule(i);
+        uint16_t scheduled;
+        if (item.enabled && Validation::timeOfDay(item.timeOfDay.c_str(), scheduled) && scheduled == minute) {
+            if (item.duration > duration) duration = item.duration;
+        }
+    }
+    if (duration) {
+        Control::Result result = dudeTimer.start(duration, millis());
+        Serial.printf("Scheduled timer: %u minutes, result %u\n", duration, static_cast<unsigned>(result));
+        if (result == Control::Result::Busy || result == Control::Result::Fault) {
+            deviceError = "A schedule was skipped because the motor was busy or faulted";
+        }
     }
 }
 
 void maintainWiFi() {
-    static unsigned long lastAttempt = 0;
-    const unsigned long RETRY_INTERVAL = 10000;
-
-    if (WiFi.status() == WL_CONNECTED) return;
-
-    unsigned long now = millis();
-    if (now - lastAttempt < RETRY_INTERVAL) return;
-    lastAttempt = now;
-
-    Serial.println("WiFi not connected, retrying...");
-
-    WiFi.disconnect(true, true);  // reset WiFi state
-    WiFi.mode(WIFI_STA);
-    WiFi.config(local_IP, gateway, subnet, primaryDNS, secondaryDNS);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    static uint32_t lastAttempt = 0;
+    static bool connected = false;
+    bool online = WiFi.status() == WL_CONNECTED;
+    if (online && !connected) {
+        Serial.print("Web app: http://");
+        Serial.println(WiFi.localIP());
+        mdnsStarted = MDNS.begin(HOSTNAME);
+        if (mdnsStarted) {
+            MDNS.addService("http", "tcp", 80);
+            MDNS.enableArduino(3232, true);
+        } else Serial.println("mDNS failed; use the printed IP address");
+    }
+    if (!online && connected && mdnsStarted) {
+        MDNS.end();
+        mdnsStarted = false;
+    }
+    connected = online;
+    if (online || millis() - lastAttempt < 10000) return;
+    lastAttempt = millis();
+    Serial.println("Retrying Wi-Fi using DHCP");
+    WiFi.reconnect();
 }
 
-void maintainTime() {
-    static unsigned long lastNtpAttempt = 0;
-    const unsigned long NTP_RETRY_INTERVAL = 10000;
-
-    // If we already have valid time, we just let Data handle auto-resync
-    if (Time.isTimeValid()) {
-        Time.loop();
+void serviceOTA() {
+    bool allowed = WiFi.status() == WL_CONNECTED && dudeTimer.phase == Control::Phase::Idle;
+    if (!allowed) {
+        if (otaStarted) ArduinoOTA.end();
+        otaStarted = false;
         return;
     }
-
-    if (WiFi.status() != WL_CONNECTED) {
-        return;  // Can't sync without WiFi; wait for maintainWiFi() to connect
+    if (!otaStarted) {
+        ArduinoOTA.begin();
+        otaStarted = true;
     }
-
-    unsigned long now = millis();
-    if (now - lastNtpAttempt < NTP_RETRY_INTERVAL) return;
-    lastNtpAttempt = now;
-
-    Serial.println("Time invalid, trying NTP sync...");
-    bool ok = Time.syncTimeFromNTP();
-    Serial.printf("NTP sync: %s\n", ok ? "OK" : "FAILED");
+    ArduinoOTA.handle();
 }
 
-void checkAndRunSchedules() {
-    if (!Time.isTimeValid()) return;  // no global time yet, skip schedule logic
-
-    time_t nowEpoch = Time.getTime();
-    if (nowEpoch == 0) return;  // safety check
-
-    struct tm localTm;
-    localtime_r(&nowEpoch, &localTm);
-
-    // Only run logic once per minute
-    static int lastMinute = -1;
-    if (localTm.tm_min == lastMinute) return;  // still same minute as last check
-    lastMinute = localTm.tm_min;
-
-    // Debug print of the current time
-    Serial.printf("Now %02d:%02d (epoch %ld)\n",
-                  localTm.tm_hour,
-                  localTm.tm_min,
-                  (long)nowEpoch);
-    indicateMinuteTick();
-
-    int nowMinutes = localTm.tm_hour * 60 + localTm.tm_min;  // Current time in "minutes since midnight"
-
-    // Go over all schedules
-    for (int i = 0; i < Data.getScheduleCount(); i++) {
-        ScheduleItem s = Data.getSchedule(i);
-        if (!s.enabled) continue;
-
-        // Parse timeOfDay like "9:03" or "09:03"
-        int sh = 0, sm = 0;
-        if (sscanf(s.timeOfDay.c_str(), "%d:%d", &sh, &sm) != 2) {
-            Serial.printf("Warning: bad time format in schedule [%d]: '%s'\n",
-                          i, s.timeOfDay.c_str());
-            continue;
-        }
-
-        int schedMinutes = sh * 60 + sm;
-
-        if (schedMinutes == nowMinutes) {
-            // This schedule should trigger now
-            Serial.printf("Trigger schedule [%d]: %s for %u minutes\n",
-                          i, s.timeOfDay.c_str(), s.duration);
-
-            setDudeTimer(s.duration);
-        }
+void serviceLed() {
+    static uint32_t lastBlink = 0;
+    static bool lit = false;
+    uint32_t now = millis();
+    if (lit && now - lastBlink >= 80) {
+        pixel.clear();
+        pixel.show();
+        lit = false;
+    }
+    if (!lit && now - lastBlink >= 5000) {
+        pixel.setPixelColor(0, Time.isTimeValid() ? pixel.Color(0, 5, 0) : pixel.Color(8, 2, 0));
+        pixel.show();
+        lastBlink = now;
+        lit = true;
     }
 }
-
-//////////////////////////////////////////////////
-//////////////////////////////////////////////////
-//////////////////////////////////////////////////
 
 void setup() {
-    delay(3000);
     Serial.begin(115200);
-    Serial.println("\nDevice Booted");
-
-    initRgbLed();
-
-    Data.begin();
-    Serial.println("Loaded data from flash:");
-    Time.begin();
     Motor::init(SERVO_PIN, SERVO_EN_PIN, SERVO_MIN_US, SERVO_MID_US, SERVO_MAX_US);
-
-    // set TZ once (it will be saved & reused next boots)
-    if (Time.getTimezone().length() == 0) {
-        Time.configureTimezone("IST-2IDT,M3.5.0/2,M10.5.0/2");
-        Serial.println("Timezone configured: IST/IDT");
+    pixel.begin();
+    pixel.setBrightness(100);
+    pixel.clear();
+    pixel.show();
+    char identifier[33];
+    snprintf(identifier, sizeof(identifier), "%08lx%08lx%08lx%08lx",
+             static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()),
+             static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
+    bootId = identifier;
+    configured = strlen(APP_ACCESS_KEY) >= 24 && strlen(APP_ACCESS_KEY) <= 96 &&
+        strlen(OTA_PASSWORD) >= 16 && strcmp(APP_ACCESS_KEY, OTA_PASSWORD) != 0 &&
+        !String(APP_ACCESS_KEY).startsWith("REPLACE_") && !String(OTA_PASSWORD).startsWith("REPLACE_") &&
+        !String(WIFI_SSID).startsWith("YOUR_") && strlen(WIFI_SSID) > 0;
+    if (!configured) {
+        Serial.println("SETUP REQUIRED: configure secrets.h with Wi-Fi, a 24+ character app key and a separate 16+ character OTA password. Motor remains disabled.");
+        return;
     }
-
-    // Bring up Wi-Fi and attempt time sync
-    startWiFiOnce();
-    if (WiFi.status() == WL_CONNECTED) {
-        bool ok = Time.syncTimeFromNTP();
-        Serial.printf("Initial NTP sync: %s\n", ok ? "OK" : "FAILED");
-    } else {
-        Serial.println("Skipping initial NTP sync (no WiFi yet).");
-    }
-
-    // Optional: re-sync every 6 hours
-    Time.enableAutoResync(6UL * 3600UL);
-
-    // Data.removeSchedule(1);
-    // Data.removeSchedule(0);
-    // add schedules manually
-    if (Data.getScheduleCount() == 0) {
-        Serial.println("No schedules found — creating test schedules...");
-        Data.addSchedule("05:40", 70, true);
-        Data.addSchedule("17:45", 75, true);
-    }
-    // Data.removeSchedule(6);
-    // Data.removeSchedule(5);
-    // Data.removeSchedule(4);
-    // Data.removeSchedule(3);
-    // Data.removeSchedule(2);
-    // Data.removeSchedule(1);
-    // Data.removeSchedule(0);
-    // Data.addSchedule("14:20", 5, true);
-    // Data.addSchedule("14:20", 3, false);
-    // Data.addSchedule("14:30", 5, true);
-    // Data.addSchedule("14:40", 5, true);
-    // Data.addSchedule("14:43", 5, true);
-
-    Serial.println("Current schedules after setup:");
+    Data.begin();
     Data.printAllSchedules();
+    Time.begin();
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname(HOSTNAME);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    ArduinoOTA.setHostname(HOSTNAME);
+    ArduinoOTA.setMdnsEnabled(false);
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+    ArduinoOTA.onStart([]() {
+        Motor::disable();
+        Serial.println("OTA update started; schedules pause during upload");
+    });
+    ArduinoOTA.onEnd([]() { Serial.println("OTA complete; rebooting without resuming timers"); });
+    ArduinoOTA.onError([](ota_error_t error) { Serial.printf("OTA error: %u\n", static_cast<unsigned>(error)); });
+    webStarted = Web.begin(APP_ACCESS_KEY, handleApi);
+    if (!webStarted) deviceError = "Web server failed to start; check serial log";
 }
 
 void loop() {
+    if (!configured) {
+        delay(100);
+        return;
+    }
+    serviceDudeTimer();
     maintainWiFi();
-    maintainTime();
+    Time.loop();
     checkAndRunSchedules();
     serviceDudeTimer();
-    serviceTimeValidBlink();
-
-    // Motor::enable();
-    // Serial.println("enable");
-    // delay(1000);
-    // Serial.println("ccw");
-    // Motor::ccw();
-    // delay(1300);
-    // // delay(170);
-    // Serial.println("stop");
-    // Motor::stop();
-    // Motor::stop();
-    // Motor::stop();
-    // delay(20000);
-    // Serial.println("cw");
-    // Motor::cw();
-    // delay(1400);
-    // // delay(150);
-    // Serial.println("stop");
-    // Motor::stop();
-    // Motor::stop();
-    // Motor::stop();
-    // delay(3000);
-    // Serial.println("disable");
-    // Motor::disable();
-    // delay(3000);
-
-    delay(5);
+    Web.loop();
+    serviceOTA();
+    serviceLed();
+    delay(2);
 }

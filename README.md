@@ -1,0 +1,216 @@
+# Stupid Smart Dude
+
+An ESP32-S3 motor scheduler with a mobile-friendly, device-hosted web app.
+No home server, cloud account, external fonts, or internet-hosted frontend assets
+are needed for local use. Internet access is needed to establish the clock using
+NTP after boot.
+
+## Local setup
+
+1. Copy [secrets.example.h](stupid_smart_dude/secrets.example.h) to
+   `stupid_smart_dude/secrets.h`. The latter is gitignored.
+2. Set your Wi-Fi name/password, a random **24-96 character ASCII app access key**,
+   and a **different random OTA password of at least 16 characters**. Use a password
+   manager. Share the app key privately with your spouse; it grants full app access.
+   Credentials are never printed by the app.
+3. Open [the sketch](stupid_smart_dude/stupid_smart_dude.ino) in Arduino IDE.
+   Select **ESP32S3 Dev Module**, with the flash size matching your actual board
+   and an OTA-capable partition scheme. The firmware is build-tested with
+   **Arduino ESP32 core 3.3.3**, the default partition, and **Adafruit NeoPixel**.
+   The default build assumes 4 MB flash; verify your module rather than guessing.
+4. Upload over USB for initial setup. The existing wiring/calibration is retained:
+   servo signal GPIO 17, active-high enable GPIO 20, NeoPixel GPIO 48;
+   clockwise/neutral/counterclockwise PWM is 1350/1500/1650 microseconds.
+   Confirm this against your board and mechanism before operating it.
+5. At 115200 baud, Serial Monitor prints `Web app: http://<device IP>`.
+   Open that address from either phone on the same home network.
+   `http://stupid-smart-dude.local` also works on networks supporting mDNS.
+6. Enter the app access key. It stays only in the page's memory; reloading the
+   page or selecting **Lock** requires entering it again.
+
+Without a configured secrets file, the sketch still compiles, but **does not
+connect or operate the motor**. Serial Monitor explains the required setup.
+Do not upload an unconfigured build as if it were ready to operate.
+
+Both initial connection and reconnection now use DHCP. A DHCP reservation in your
+router is recommended for a stable address. Phones on an isolated guest network
+may not be able to reach the ESP32.
+
+### Local network security
+
+This first version uses **HTTP, not HTTPS**. The access key authenticates API
+requests but does not encrypt the local connection. Use only a trusted WPA2/WPA3
+home network, preferably separating untrusted/guest devices. Do not open router
+ports to the ESP32, its web app, or OTA.
+
+Every API request requires `X-App-Key`. Mutations use POST, strict field
+validation, a revision token, and a body limit of 256 bytes. Foreign browser
+origins are rejected, CORS is not enabled, and accepted Host values are the
+device IP and `stupid-smart-dude.local` (optionally with `:80`). The native ESP-IDF
+HTTP server also bounds headers/URIs, uses four client sockets with LRU eviction,
+and has two-second socket timeouts. The access key is not a URL parameter or cookie.
+
+Earlier project versions contained Wi-Fi credentials in source. Removing them
+from current files does **not** remove them from Git history or old firmware:
+rotate those credentials if the repository or files were shared. This change
+does not rewrite your history.
+
+## App behavior
+
+- Live commanded state, countdown, expected return time when the clock is valid,
+  and the next enabled daily routine.
+- Start a manual timer for **1-120 whole minutes**. Zero is invalid, not cancellation.
+- During an active countdown, a request longer than the remaining time extends
+  the deadline to that many minutes from now. A shorter/equal request does nothing.
+- **Cancel & return home** runs the same clockwise return movement as expiry.
+  Start/extend/cancel requests are rejected during preparation, outward movement,
+  return, and settling. Cancel is not an emergency stop.
+- Add, edit, delete, enable, and disable up to **32 daily schedules**.
+  Two phones cannot silently overwrite each other's edits. A conflict requires
+  reviewing the latest state; unsaved form input is retained.
+- Simultaneous schedules use the longest duration. A due schedule encountered
+  while the motor is moving/faulted is skipped and reported in the dashboard.
+- Missed schedule minutes are not replayed. The boot/initial-sync minute is
+  skipped. A civil-time high-water mark suppresses repeats after a backward
+  clock change, including the repeated daylight-saving hour. Scheduling resumes
+  once local time passes the previously observed minute.
+- Empty schedule lists remain empty after reboot. No test schedules are created.
+- Wi-Fi/time/storage/PWM faults and disconnected or stale UI state are visible.
+  Controls are disabled when state becomes stale; uncertain command outcomes are
+  not automatically retried.
+
+### Motor and failure behavior
+
+Motor phases are nonblocking: enable and settle for 1000 ms, outward for 1300 ms,
+count down, return for 1400 ms, settle for 1020 ms, then disable. These are the
+existing movement timings, not position measurements. The UI never claims a
+sensor-verified home position.
+
+The user-described spring returns the mechanism after loss of power. Software
+reboot and PWM/output failures must also be checked on the real mechanism.
+On detected PWM failure, the enable output is disabled and further starts are
+blocked until reboot. The app is not a substitute for mechanical safeguards or
+an independent physical power switch.
+
+Closing the browser or losing Wi-Fi does not stop an active timer. Schedules
+continue after internet loss if the clock has already synchronized. Cold boot
+without NTP pauses schedules, but manual duration timers remain available once
+the phone can reach the app. Interrupted timers are **not resumed after reboot**.
+
+HTTP runs on a separate ESP-IDF task. It passes validated requests to the device
+loop through a queue; only the device loop accesses schedules and motor state.
+Slow HTTP clients therefore do not hold the control loop while receiving/sending
+network data. NVS writes and hardware/library latency still require real-device
+timing verification; this is not a hard-real-time safety guarantee.
+
+### Persistence and timezone
+
+Existing `data_store` entries (`count`, `s0`, ...) are loaded and validated.
+The first successful edit writes the complete list to one NVS value,
+`schedules_v1`; legacy keys are retained for recovery. A failed write does not
+replace the in-memory list or advance its revision. Corrupt/oversized saved data
+disables schedule management with an explicit error rather than overwriting it.
+
+The stored timezone is retained. New installations default to Israel:
+`IST-2IDT,M3.4.4/26,M10.5.0`. The earlier sketch's
+`IST-2IDT,M3.5.0/2,M10.5.0/2` starts summer time on the wrong day; the dashboard
+warns if that legacy setting is present. To explicitly change it, add
+`Time.configureTimezone("IST-2IDT,M3.4.4/26,M10.5.0");` immediately after
+`Time.begin();` in setup and upload while idle. It persists and does not rewrite
+flash when unchanged. Use a verified POSIX timezone rule for other locations;
+there is no timezone editor or automatic timezone database in this version.
+
+NTP starts without blocking. The last-sync timestamp is updated only by an actual
+SNTP synchronization callback. Resynchronization is requested at a six-hour
+interval; the dashboard warns when the last confirmed sync is older than 12 hours.
+
+## Firmware updates
+
+ArduinoOTA is included in the ESP32 board package and is password-protected using
+`OTA_PASSWORD`. Use Arduino IDE's network port, or Arduino CLI's network upload
+with the OTA password. If discovery is unavailable, use the printed IP.
+Keep OTA support and an OTA-capable partition in future firmware.
+
+The OTA listener is stopped during non-idle motor phases, not just hidden in the
+UI. Updates pause schedule handling, reboot the board, and do not resume an
+interrupted timer. Upload while idle with no schedule about to start. The app may
+temporarily show disconnected during an upload. Verify failed/interrupted update
+recovery on the device. Never expose OTA to the internet.
+
+## Build and tests
+
+With Arduino CLI on PATH and the ESP32 board package/NeoPixel library installed:
+
+```powershell
+arduino-cli compile --fqbn esp32:esp32:esp32s3 .\stupid_smart_dude
+```
+
+No extra firmware web/JSON libraries or filesystem upload are needed.
+[ui.h](stupid_smart_dude/src/web/ui.h) embeds the HTML, CSS, and JavaScript in
+program flash. Building without secrets validates the same implementation, but
+produces the setup-required, non-operating firmware described above.
+
+Optional Windows host tests use an isolated Python environment to supply Zig's
+C++ compiler and Playwright's Chromium/Node runtime:
+
+```powershell
+python -m venv .\build\test-venv
+.\build\test-venv\Scripts\python.exe -m pip install -r .\tests\requirements.txt
+.\build\test-venv\Scripts\python.exe -m playwright install chromium
+.\tests\run.ps1 -Python .\build\test-venv\Scripts\python.exe
+```
+
+Use your organization's approved script-signing/execution policy to run the test
+launcher. It does not change machine policy. The commands inside the launcher
+can also be run individually in PowerShell.
+
+- Native C++ tests exercise the actual timer, input/form parsing, schedule-clock,
+  and data-manager code. Fake Arduino/NVS adapters allow deterministic clock,
+  reboot, corruption and write-failure scenarios; they do not simulate physical flash.
+- Browser tests serve the **actual embedded UI** with a simulated device API.
+  They cover mobile/desktop layout, access-key handling, command shapes, schedule
+  CRUD, two-phone conflicts, uncertain writes, unavailable time/storage, and
+  disconnected/invalid state. They do not prove the ESP32 HTTP transport works on
+  real Wi-Fi.
+
+### Hardware acceptance before regular use
+
+Verify both phones on home Wi-Fi; 1-minute and 120-minute limits; extension and
+cancel; simultaneous routines; empty-list persistence; response during motor
+movement and slow HTTP requests; disconnect/reconnect; NTP unavailable at boot;
+actual expiry/return timings; spring return on power loss; software reboot;
+and authenticated idle-only OTA, including failed upload recovery.
+Confirm `http://<IP>/api/status` without the key is rejected.
+No automatic deployment or physical actuation is part of the host tests.
+
+## Remote access later
+
+**Recommended: Tailscale on both phones plus a compatible always-on home gateway.**
+The ESP32 does not run Tailscale itself. Use a compatible router, NAS, PC, or small
+computer as a subnet router; advertise only the ESP32's address if possible and
+restrict access to its HTTP port for your two identities. Then open the same
+device IP from your phone over cellular. mDNS names generally do not cross the
+VPN. No inbound router port forwarding is needed.
+
+[Tailscale Personal](https://tailscale.com/docs/account/manage-plans/free-plans-discounts)
+currently includes six free users, enough for two people. Hardware and electricity
+are separate. Verify current limits before setup.
+[Subnet-router documentation](https://tailscale.com/docs/features/subnet-routers)
+explains the gateway configuration. The VPN encrypts the phone-to-gateway path;
+the gateway-to-ESP32 LAN hop remains HTTP.
+
+Other options:
+
+| Option | Main trade-off |
+| --- | --- |
+| WireGuard on a compatible home router | Free software, but more networking setup; CGNAT/public-IP availability can matter |
+| Cloudflare Tunnel **with Access** | Browser login without a VPN app; needs a gateway and normally a domain; configure both user identities and protect every API path |
+| Rented VPS | Recurring cost, patching and authentication responsibility; still needs a secure connection back to the device |
+| Outbound IoT backend | Can avoid a home gateway, but requires additional firmware/backend design and provider-dependent costs |
+
+Remote access is **not configured by this change**. A custom-domain reverse proxy
+would also require a deliberate update to the app's Host/Origin allowlist and
+end-to-end authentication tests; do not bypass those checks to make it work.
+GitHub Pages can host static files but does not provide a secure route into your
+home network. Test over cellular for both authorized users, reject unauthorized
+access, and verify revocation before enabling remote control.

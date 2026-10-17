@@ -32,33 +32,38 @@ namespace Motor {
     return true;
   }
 
-  void enable() {
-    digitalWrite(s_enablePin, HIGH);
-
+  bool enable() {
     if (!s_attached) {
       s_attached = ledcAttach(s_servoPin, s_freq, s_res);
     }
-    // stop by default
-    if (s_attached) ledcWrite(s_servoPin, usToDuty(s_midUs));
+    if (!s_attached || !ledcWrite(s_servoPin, usToDuty(s_midUs))) {
+      Serial.println("Motor PWM initialization failed; output disabled");
+      disable();
+      return false;
+    }
+    digitalWrite(s_enablePin, HIGH);
+    return true;
   }
 
   void disable() {
-    // stop first
+    digitalWrite(s_enablePin, LOW);
     if (s_attached) {
-      ledcWrite(s_servoPin, usToDuty(s_midUs));
-      delay(20);
+      if (!ledcWrite(s_servoPin, usToDuty(s_midUs))) Serial.println("Motor stop PWM failed; power disabled");
       ledcDetach(s_servoPin);
       s_attached = false;
     }
-    digitalWrite(s_enablePin, LOW);
   }
 
-  void writeUs(uint16_t us) {
-    if (!s_attached) return;
-    ledcWrite(s_servoPin, usToDuty(us));
+  bool writeUs(uint16_t us) {
+    if (!s_attached || !ledcWrite(s_servoPin, usToDuty(us))) {
+      Serial.println("Motor PWM write failed; power disabled");
+      disable();
+      return false;
+    }
+    return true;
   }
 
-  void cw()   { writeUs(s_minUs); }
-  void ccw()  { writeUs(s_maxUs); }
-  void stop() { writeUs(s_midUs); }
+  bool cw()   { return writeUs(s_minUs); }
+  bool ccw()  { return writeUs(s_maxUs); }
+  bool stop() { return writeUs(s_midUs); }
 }

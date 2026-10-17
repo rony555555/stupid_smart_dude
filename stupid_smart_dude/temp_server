@@ -1,8 +1,9 @@
 #include <Arduino.h>
 #include <WiFi.h>
 
-const char* SSID     = "Yadin";
-const char* PASSWORD = "54005400";
+#include "secrets.h"
+const char* SSID     = WIFI_SSID;
+const char* PASSWORD = WIFI_PASS;
 
 IPAddress local_IP(10, 100, 102, 101);   // static IP you want for the ESP32
 IPAddress gateway(10, 100, 102, 1);      // usually your router's IP

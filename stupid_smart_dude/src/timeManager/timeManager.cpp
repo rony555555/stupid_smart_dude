@@ -1,130 +1,68 @@
 #include "timeManager.h"
-#include <WiFi.h>  // for WiFi.status()
-#include <time.h>  // for time(), configTime, configTzTime
+#include <WiFi.h>
+#include <atomic>
+#include <esp_sntp.h>
 
 TimeManager Time;
+static std::atomic<time_t> lastSync{0};
 
-TimeManager::TimeManager()
-  : timeValid(false),
-    lastSyncEpoch(0),
-    resyncInterval(0),
-    tzString("") {
-}
-
-void TimeManager::begin() {
-    prefs.begin("time_store", false);
-    loadTZ();
-
-    // Note: we don't call configTzTime here because we only want
-    // to start SNTP when we actually sync. TZ will be applied then.
-    timeValid = false;
-    lastSyncEpoch = 0;
-}
-
-// ========== TZ persistence ==========
-void TimeManager::saveTZ() {
-    prefs.putString("tz", tzString);
-}
-
-void TimeManager::loadTZ() {
-    tzString = prefs.getString("tz", "");
-}
-
-void TimeManager::configureTimezone(const String& tz) {
-    tzString = tz;
-    saveTZ();
-    // configTzTime will apply TZ on the next sync
-}
-
-const String& TimeManager::getTimezone() const {
-    return tzString;
-}
-
-// ========== Time validity ==========
-bool TimeManager::isTimeValid() const {
-    return timeValid;
-}
-
-void TimeManager::invalidateTime() {
-    timeValid = false;
-}
-
-// ========== Get current time ==========
-time_t TimeManager::getTime() const {
-    if (!timeValid) {
-        return 0;
-    }
-    time_t nowEpoch = 0;
-    time(&nowEpoch);  // read from ESP32 RTC (set by SNTP)
-    return nowEpoch;
-}
-
-// ========== NTP sync ==========
-bool TimeManager::syncTimeFromNTP(const char* server1,
-                                  const char* server2,
-                                  uint32_t timeoutMs) {
-    if (WiFi.status() != WL_CONNECTED) {
+bool TimeManager::configureTimezone(const String& timezone) {
+    if (!ready || timezone.isEmpty() || timezone.length() > 80) {
+        Serial.println("Timezone update rejected: storage unavailable or invalid timezone length");
         return false;
     }
-
-    // Start SNTP with TZ if we have one
-    if (tzString.length() > 0) {
-        configTzTime(tzString.c_str(), server1, server2);
-    } else {
-        configTime(0, 0, server1, server2); // UTC
+    if (timezone != tzString && prefs.putString("tz", timezone) != timezone.length()) {
+        error = "Cannot save timezone";
+        Serial.println(error);
+        return false;
     }
-
-    uint32_t start = millis();
-    time_t nowEpoch = 0;
-    const time_t saneThreshold = 978307200; // 2001-01-01
-
-    // Wait for SNTP to set a sane time
-    do {
-        delay(200);
-        time(&nowEpoch);
-        if (nowEpoch >= saneThreshold) break;
-    } while (millis() - start < timeoutMs);
-
-    if (nowEpoch >= saneThreshold) {
-        timeValid = true;
-        lastSyncEpoch = nowEpoch;
-        return true;
-    }
-
-    // No sane time received
-    return false;
+    tzString = timezone;
+    setenv("TZ", tzString.c_str(), 1);
+    tzset();
+    return true;
 }
 
-// ========== Auto-resync ==========
-void TimeManager::enableAutoResync(uint32_t intervalSeconds) {
-    resyncInterval = intervalSeconds; // 0 disables auto-resync
-}
-
-time_t TimeManager::getLastSyncEpoch() const {
-    return lastSyncEpoch;
+bool TimeManager::begin() {
+    if (!prefs.begin("time_store", false)) {
+        error = "Cannot open timezone storage";
+        Serial.println(error);
+        return false;
+    }
+    tzString = prefs.getString("tz", "");
+    if (tzString.isEmpty()) {
+        tzString = "IST-2IDT,M3.4.4/26,M10.5.0";
+        if (prefs.putString("tz", tzString) != tzString.length()) {
+            error = "Cannot save timezone";
+            Serial.println(error);
+            return false;
+        }
+    }
+    setenv("TZ", tzString.c_str(), 1);
+    tzset();
+    sntp_set_time_sync_notification_cb([](struct timeval* tv) {
+        if (tv->tv_sec >= 978307200) lastSync.store(tv->tv_sec);
+    });
+    ready = true;
+    return true;
 }
 
 void TimeManager::loop() {
-    if (!timeValid) {
-        return;  // no point resyncing "automatically" if we never had valid time
+    if (!ready) return;
+    if (!started && WiFi.status() == WL_CONNECTED) {
+        configTzTime(tzString.c_str(), "pool.ntp.org", "time.nist.gov");
+        sntp_set_sync_interval(6UL * 3600UL * 1000UL);
+        startMs = millis();
+        started = true;
+        Serial.println("NTP synchronization started");
     }
-    if (resyncInterval == 0) {
-        return;  // auto-resync disabled
+    if (started && !isTimeValid() && !timeoutReported && millis() - startMs >= 12000) {
+        error = "Waiting for NTP; daily schedules are paused";
+        Serial.println(error);
+        timeoutReported = true;
     }
-    if (WiFi.status() != WL_CONNECTED) {
-        return;  // can't resync without WiFi
-    }
-
-    time_t nowEpoch = 0;
-    time(&nowEpoch);
-    if (nowEpoch == 0) {
-        return;
-    }
-
-    if (nowEpoch >= lastSyncEpoch + (time_t)resyncInterval) {
-        // Try a new sync. If it fails, we keep old timeValid = true, old lastSyncEpoch
-        if (syncTimeFromNTP()) {
-            // syncTimeFromNTP will set lastSyncEpoch on success
-        }
-    }
+    if (isTimeValid()) error = "";
 }
+
+bool TimeManager::isTimeValid() const { return lastSync.load() != 0; }
+time_t TimeManager::getTime() const { return isTimeValid() ? time(nullptr) : 0; }
+time_t TimeManager::getLastSyncEpoch() const { return lastSync.load(); }

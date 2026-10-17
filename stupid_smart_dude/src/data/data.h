@@ -1,48 +1,40 @@
-#ifndef DATA_H
-#define DATA_H
-
+#pragma once
 #include <Arduino.h>
 #include <Preferences.h>
 #include <vector>
+#include "../control/validation.h"
 
-// Structure for a single schedule entry
 struct ScheduleItem {
-    String timeOfDay;   // e.g. "06:00"
-    uint16_t duration;  // in minutes
-    bool enabled;       // true or false
+    String timeOfDay;
+    uint16_t duration;
+    bool enabled;
 };
 
 class DataManager {
-   private:
-    Preferences prefs;                    // For saving to flash
-    std::vector<ScheduleItem> schedules;  // In-memory list of schedules
-
-    // Helper functions
-    String serializeSchedule(const ScheduleItem& item);
-    ScheduleItem deserializeSchedule(const String& data);
-
-    void saveSchedules();
-    void loadSchedules();
-
-   public:
-    DataManager();
-
-    // --- Schedule Handling ---
-    void addSchedule(String timeOfDay, uint16_t duration, bool enabled);
-    void updateSchedule(int index, String timeOfDay, uint16_t duration, bool enabled);
-    void removeSchedule(int index);
-    ScheduleItem getSchedule(int index);
-    int getScheduleCount();
+public:
+    bool begin();
+    bool addSchedule(String timeOfDay, uint16_t duration, bool enabled);
+    bool updateSchedule(int index, String timeOfDay, uint16_t duration, bool enabled);
+    bool removeSchedule(int index);
+    ScheduleItem getSchedule(int index) const;
+    int getScheduleCount() const;
     bool isValidScheduleIndex(int index) const;
-    String makeScheduleKey(int index) const;
+    bool isReady() const { return ready; }
+    uint32_t getRevision() const { return revision; }
+    const String& getError() const { return error; }
+    void printAllSchedules() const;
 
-    // --- Persistence ---
-    void begin();
-
-    // --- Debugging ---
-    void printAllSchedules();
+private:
+    Preferences prefs;
+    std::vector<ScheduleItem> schedules;
+    bool ready = false;
+    uint32_t revision = 0;
+    String error;
+    bool fail(const char* message);
+    bool loadSchedules();
+    bool saveSchedules(const std::vector<ScheduleItem>& next);
+    bool parseSchedule(const String& data, ScheduleItem& item);
+    bool makeSchedule(const String& time, uint16_t duration, bool enabled, ScheduleItem& item);
 };
 
-extern DataManager Data;  // Global instance
-
-#endif
+extern DataManager Data;
