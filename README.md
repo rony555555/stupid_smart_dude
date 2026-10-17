@@ -79,6 +79,60 @@ does not rewrite your history.
   Controls are disabled when state becomes stale; uncertain command outcomes are
   not automatically retried.
 
+### Activity history and in-page notifications
+
+**Activity history**, below Device Health, is collapsed by default and shows the
+newest **100 device events**. Both phones read the same ESP32-owned history.
+Entries include boot, timer starts/extensions/cancellation, countdown/return
+completion, saved schedule changes, save/load failures, scheduling pauses/skips,
+clock synchronization, device Wi-Fi transitions, PWM faults and update activity.
+Starts mean the firmware accepted the operation, not that a sensor confirmed
+movement. Changes are logged as saved only after a successful flash write.
+
+History is a bounded RAM ring buffer (about 19 KB), not a flash log. It clears on
+every device restart/firmware update; schedules still persist in flash. Once full,
+the oldest event is replaced. Entries retain their event time or, if the clock was
+not synchronized, uptime. Clock adjustments do not reorder the event IDs or
+invent timestamps for older entries. Passwords and access keys are never logged.
+Phone-only connection trouble stays in the local connection banner, since the
+ESP32 cannot know whether a particular phone has lost connectivity.
+
+Silent, dismissible **Device updates** report new schedule save/load failures,
+scheduling pauses/skips, and **normal timer completion after the programmed
+return sequence finishes**. Cancellation is a different history event and does
+not trigger a normal-completion notification. Existing ongoing clock/storage/PWM
+warnings and the connection-loss banner remain visible as appropriate.
+An isolated skipped schedule is historical, not a permanent motor-fault warning.
+
+Up to five latest event notifications are shown together; older ones remain in
+history until evicted. Each phone tracks notification IDs independently while the
+page is open. Repeated polls and dismissals do not replay notifications. Logging
+in or observing a new device boot establishes a baseline without replaying old
+alerts; current fault banners still show existing problems. After a temporary
+disconnect, unseen retained events can be shown when polling resumes. If more than
+100 events have elapsed, the UI reports a history gap rather than claiming it has
+every event.
+
+These are **in-page alerts only**: no sound, browser notification permission,
+push service, background delivery guarantee, or remote access is added. A sleeping
+phone or background browser tab may suspend polling. Loss of connection does not
+identify whether the ESP32 lost power or the network failed.
+
+`GET /api/status` includes `bootId` and `activityLatestId`. The UI fetches
+authenticated `GET /api/history` on first connection and when that ID changes,
+not on every unchanged status poll. The response contains `bootId`, `latestId`,
+and at most 100 newest-first events with `id`, `time`, `uptimeSeconds`, `level`,
+`notify`, and `message`. Failed history reads show an explicit error and retry
+without disabling controls whose separate live status remains valid.
+
+After updating firmware, reload the page. Verify a saved routine appears on both
+phones, a one-minute timer notifies only after return, cancellation does not
+notify as normal completion, and an idle reboot clears history but not schedules.
+Native tests cover the ring buffer and real timer/completion tracking; browser
+tests use the actual UI with a simulated API for cross-phone history, suppression,
+errors, eviction and mobile layout. Physical hardware behavior still requires
+these checks on your ESP32.
+
 ### Motor and failure behavior
 
 Motor phases are nonblocking: enable and settle for 1000 ms, outward for 1300 ms,

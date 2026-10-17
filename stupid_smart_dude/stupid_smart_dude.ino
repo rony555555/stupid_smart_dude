@@ -3,12 +3,14 @@
 #include <ESPmDNS.h>
 #include <Adafruit_NeoPixel.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 #include "src/data/data.h"
 #include "src/timeManager/timeManager.h"
 #include "src/motor/motor.h"
 #include "src/control/timer.h"
 #include "src/web/web.h"
 #include "src/web/form.h"
+#include "src/activity/history.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -32,12 +34,55 @@ bool otaStarted = false;
 bool webStarted = false;
 bool mdnsStarted = false;
 String deviceError;
+Activity::History activity;
+Activity::Completion completion;
+
+void recordEvent(const String& message, Activity::Level level = Activity::Level::Info, bool notify = false) {
+    if (!activity.add(Time.getTime(), esp_timer_get_time() / 1000000ULL, level, notify, message.c_str())) {
+        Serial.println("Activity event rejected: invalid message or event ID exhausted");
+        deviceError = "Activity history could not record an event; check serial log";
+    }
+}
+
+void recordTimerCommand(Control::Result result, uint32_t duration, bool scheduled) {
+    completion.command(result);
+    String source = scheduled ? "Scheduled timer" : "Manual timer";
+    if (result == Control::Result::Started) recordEvent(source + " started: " + String(duration) + " minutes; preparing motor.");
+    if (result == Control::Result::Extended) recordEvent(source + " extended to " + String(duration) + " minutes remaining.");
+    if (result == Control::Result::Cancelled) recordEvent("Timer cancelled manually; return movement requested.");
+    if (scheduled && result == Control::Result::Unchanged) recordEvent("Scheduled timer left unchanged: existing remaining time is longer.");
+}
+
+String historyJson() {
+    String response;
+    if (!response.reserve(256 + activity.size() * 400)) return "";
+    response = "{\"bootId\":" + jsonString(bootId) + ",\"latestId\":" + String(activity.latestId()) + ",\"events\":[";
+    for (size_t i = 0; i < activity.size(); ++i) {
+        const auto& event = *activity.newest(i);
+        if (i) response += ',';
+        char timestamp[32] = "";
+        if (event.epoch) {
+            time_t epoch = event.epoch;
+            struct tm local;
+            localtime_r(&epoch, &local);
+            strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &local);
+        }
+        const char* level = event.level == Activity::Level::Error ? "error" :
+            event.level == Activity::Level::Warning ? "warning" : "info";
+        response += "{\"id\":" + String(event.id) + ",\"time\":" + jsonString(timestamp);
+        response += ",\"uptimeSeconds\":" + String(static_cast<unsigned long long>(event.uptimeSeconds));
+        response += ",\"level\":" + jsonString(level) + ",\"notify\":" + (event.notify ? "true" : "false");
+        response += ",\"message\":" + jsonString(event.message) + "}";
+    }
+    return response + "]}";
+}
 
 String version(uint32_t revision) {
     return bootId + "-" + String(revision);
 }
 
 void serviceDudeTimer() {
+    Control::Phase before = dudeTimer.phase;
     Control::Action action = dudeTimer.tick(millis());
     bool ok = true;
     switch (action) {
@@ -51,6 +96,19 @@ void serviceDudeTimer() {
     if (!ok) {
         dudeTimer.fail();
         deviceError = "Motor PWM failed; output disabled. Check hardware before restarting.";
+        recordEvent(deviceError, Activity::Level::Error);
+    }
+    if (before == Control::Phase::MovingOut && dudeTimer.phase == Control::Phase::Active) {
+        recordEvent("Outward movement finished; countdown is active.");
+    }
+    if (before == Control::Phase::Active && dudeTimer.phase == Control::Phase::Returning) {
+        recordEvent("Countdown elapsed; programmed return movement started.");
+    }
+    if (action == Control::Action::Disable && ok) {
+        bool normal = completion.normal(before, dudeTimer.phase);
+        recordEvent(normal ? "Timer completed; programmed return sequence finished." :
+                             "Cancelled timer: programmed return sequence finished.",
+                    Activity::Level::Info, normal);
     }
     if (action != Control::Action::None) Serial.printf("Timer state: %s\n", dudeTimer.state());
 }
@@ -110,6 +168,8 @@ String statusJson() {
     response = "{\"state\":" + jsonString(dudeTimer.state());
     response += ",\"timerRevision\":" + jsonString(version(dudeTimer.revision));
     response += ",\"scheduleRevision\":" + jsonString(version(Data.getRevision()));
+    response += ",\"bootId\":" + jsonString(bootId);
+    response += ",\"activityLatestId\":" + String(activity.latestId());
     response += ",\"remainingSeconds\":" + String((dudeTimer.remainingMs(millis()) + 999) / 1000);
     response += ",\"epoch\":" + String(static_cast<long long>(now));
     response += ",\"clock\":" + jsonString(clock);
@@ -139,6 +199,10 @@ String statusJson() {
 void handleApi(WebRequest& request) {
     if (!request.post) {
         if (strcmp(request.path, "/api/status") == 0) request.response = statusJson();
+        else if (strcmp(request.path, "/api/history") == 0) {
+            request.response = historyJson();
+            if (request.response.isEmpty()) webError(request, "503 Service Unavailable", "Not enough memory to read activity history");
+        }
         else webError(request, "404 Not Found", "Unknown API route");
         return;
     }
@@ -174,6 +238,7 @@ void handleApi(WebRequest& request) {
             return;
         }
         Control::Result result = start ? dudeTimer.start(duration, millis()) : dudeTimer.cancel(millis());
+        recordTimerCommand(result, duration, false);
         serviceDudeTimer();
         if (result == Control::Result::Fault || dudeTimer.phase == Control::Phase::Fault) {
             webError(request, "503 Service Unavailable", "Motor fault; check hardware before restarting");
@@ -202,6 +267,8 @@ void handleApi(WebRequest& request) {
         return;
     }
     bool saved;
+    bool recoveringStorage = !Data.getError().isEmpty();
+    String scheduleTime = remove ? Data.getSchedule(index).timeOfDay : String(form.get("time"));
     if (remove) {
         saved = Data.removeSchedule(index);
     } else {
@@ -219,8 +286,46 @@ void handleApi(WebRequest& request) {
         saved = add ? Data.addSchedule(time, duration, enabled[0] == '1') :
             Data.updateSchedule(index, time, duration, enabled[0] == '1');
     }
-    if (saved) request.response = "{\"result\":\"saved\"}";
-    else webError(request, "500 Internal Server Error", Data.getError());
+    if (saved) {
+        String change = remove ? "deleted" : add ? "added" : "updated";
+        String description = "Routine " + scheduleTime + " " + change;
+        if (!remove) description += ": " + String(duration) + " minutes, " + (strcmp(form.get("enabled"), "1") == 0 ? "enabled" : "disabled");
+        recordEvent(description + "; saved to device flash.");
+        if (recoveringStorage) recordEvent("Schedule storage recovered; save succeeded.");
+        request.response = "{\"result\":\"saved\"}";
+    } else {
+        recordEvent("Schedule save failed: " + Data.getError(), Activity::Level::Error, true);
+        webError(request, "500 Internal Server Error", Data.getError());
+    }
+}
+
+void serviceActivityHealth() {
+    static bool paused = false;
+    static time_t lastSync = 0;
+    static bool scanned = false;
+    static uint32_t scheduleRevision = 0;
+    static bool hasEnabledSchedules = false;
+    if (!scanned || scheduleRevision != Data.getRevision()) {
+        hasEnabledSchedules = false;
+        for (int i = 0; i < Data.getScheduleCount(); ++i) {
+            if (Data.getSchedule(i).enabled) { hasEnabledSchedules = true; break; }
+        }
+        scanned = true;
+        scheduleRevision = Data.getRevision();
+    }
+    bool nowPaused = Data.isReady() && hasEnabledSchedules && !Time.isTimeValid();
+    if (nowPaused != paused) {
+        recordEvent(nowPaused ? "Daily schedules paused: waiting for a valid device clock." :
+                    Time.isTimeValid() ? "Device clock is valid; daily scheduling is available." :
+                    "Clock-related scheduling pause cleared: no enabled routines.",
+                    nowPaused ? Activity::Level::Warning : Activity::Level::Info, nowPaused);
+        paused = nowPaused;
+    }
+    time_t sync = Time.getLastSyncEpoch();
+    if (sync && sync != lastSync) {
+        recordEvent("Device clock synchronized with NTP.");
+        lastSync = sync;
+    }
 }
 
 void checkAndRunSchedules() {
@@ -240,9 +345,10 @@ void checkAndRunSchedules() {
     }
     if (duration) {
         Control::Result result = dudeTimer.start(duration, millis());
+        recordTimerCommand(result, duration, true);
         Serial.printf("Scheduled timer: %u minutes, result %u\n", duration, static_cast<unsigned>(result));
         if (result == Control::Result::Busy || result == Control::Result::Fault) {
-            deviceError = "A schedule was skipped because the motor was busy or faulted";
+            recordEvent("Daily schedule skipped: motor is moving or faulted.", Activity::Level::Warning, true);
         }
     }
 }
@@ -252,6 +358,7 @@ void maintainWiFi() {
     static bool connected = false;
     bool online = WiFi.status() == WL_CONNECTED;
     if (online && !connected) {
+        recordEvent("Device connected to home Wi-Fi.");
         Serial.print("Web app: http://");
         Serial.println(WiFi.localIP());
         mdnsStarted = MDNS.begin(HOSTNAME);
@@ -260,9 +367,12 @@ void maintainWiFi() {
             MDNS.enableArduino(3232, true);
         } else Serial.println("mDNS failed; use the printed IP address");
     }
-    if (!online && connected && mdnsStarted) {
-        MDNS.end();
-        mdnsStarted = false;
+    if (!online && connected) {
+        recordEvent("Device lost its Wi-Fi connection.", Activity::Level::Warning);
+        if (mdnsStarted) {
+            MDNS.end();
+            mdnsStarted = false;
+        }
     }
     connected = online;
     if (online || millis() - lastAttempt < 10000) return;
@@ -322,9 +432,11 @@ void setup() {
         Serial.println("SETUP REQUIRED: configure secrets.h with Wi-Fi, a 24+ character app key and a separate 16+ character OTA password. Motor remains disabled.");
         return;
     }
-    Data.begin();
+    recordEvent("Device booted; activity history starts here. Interrupted timers are not resumed.");
+    if (!Data.begin()) recordEvent("Schedule load failed: " + Data.getError(), Activity::Level::Error, true);
+    else recordEvent("Loaded " + String(Data.getScheduleCount()) + " saved daily routines.");
     Data.printAllSchedules();
-    Time.begin();
+    if (!Time.begin()) recordEvent("Clock setup failed: " + Time.getError(), Activity::Level::Error);
     WiFi.mode(WIFI_STA);
     WiFi.setHostname(HOSTNAME);
     WiFi.setAutoReconnect(true);
@@ -335,9 +447,13 @@ void setup() {
     ArduinoOTA.onStart([]() {
         Motor::disable();
         Serial.println("OTA update started; schedules pause during upload");
+        recordEvent("Firmware update started; scheduling is paused during upload.", Activity::Level::Warning, true);
     });
     ArduinoOTA.onEnd([]() { Serial.println("OTA complete; rebooting without resuming timers"); });
-    ArduinoOTA.onError([](ota_error_t error) { Serial.printf("OTA error: %u\n", static_cast<unsigned>(error)); });
+    ArduinoOTA.onError([](ota_error_t error) {
+        Serial.printf("OTA error: %u\n", static_cast<unsigned>(error));
+        recordEvent("Firmware update failed, error " + String(static_cast<unsigned>(error)) + "; device loop will resume.", Activity::Level::Error);
+    });
     webStarted = Web.begin(APP_ACCESS_KEY, handleApi);
     if (!webStarted) deviceError = "Web server failed to start; check serial log";
 }
@@ -350,6 +466,7 @@ void loop() {
     serviceDudeTimer();
     maintainWiFi();
     Time.loop();
+    serviceActivityHealth();
     checkAndRunSchedules();
     serviceDudeTimer();
     Web.loop();

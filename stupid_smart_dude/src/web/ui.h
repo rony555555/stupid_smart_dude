@@ -34,6 +34,7 @@ const char APP_HTML[] PROGMEM = R"HTML(<!doctype html>
       <section class="page-heading"><div><span class="eyebrow">YOUR EVERYDAY, SIMPLIFIED</span><h1>Make yourself at home.</h1><p>Your timer and routines, all in one place.</p></div><span class="local-label">LOCAL DEVICE CONTROL</span></section>
       <div id="offline" class="notice warning" role="alert" hidden>Connection lost. Values may be out of date and controls are paused. The device keeps running independently.</div>
       <div id="message" class="notice" role="status" hidden></div>
+      <div id="event-notice" class="notice" role="status" aria-live="polite" hidden><div class="card-heading"><strong>Device updates</strong><button id="dismiss-events" class="quiet" type="button">Dismiss</button></div><ul id="event-notifications"></ul></div>
       <div id="health-warning" class="notice warning" role="alert" hidden></div>
       <div class="dashboard">
         <section class="timer-card card">
@@ -79,6 +80,15 @@ const char APP_HTML[] PROGMEM = R"HTML(<!doctype html>
           </dl>
           <details><summary>Timezone &amp; operating notes</summary><p id="timezone"></p><p>Timers continue if your phone disconnects. Daily routines need a valid device clock. Interrupted timers do not restart after reboot. Power loss returns the mechanism by spring; software cannot verify its position.</p></details>
         </section>
+        <section class="health-card card activity-card">
+          <details id="activity-widget">
+            <summary>Activity history <span id="history-count" class="badge">Loading</span></summary>
+            <p class="fine-print">Latest 100 device events, newest first. Stored in RAM and cleared on every device restart. Shared by both phones; no position sensor verification.</p>
+            <p id="history-empty" class="fine-print" hidden>No activity recorded yet.</p>
+            <ol id="history-list" class="history-list" aria-label="Device activity"></ol>
+          </details>
+          <p id="history-error" class="error" role="status" hidden></p>
+        </section>
       </div>
     </div>
   </main>
@@ -93,6 +103,7 @@ const char APP_CSS[] PROGMEM = R"CSS(
 @media(max-width:720px){.shell{padding:0 18px}.topbar{min-height:88px}.brand{font-size:21px}.brand-caption,.local-label{display:none}.page-heading{padding:30px 0 22px}.page-heading h1{letter-spacing:-1px}.dashboard{grid-template-columns:1fr;gap:18px}.card{padding:22px}.health-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}.timer-face{padding:25px 8px 22px}.countdown{font-size:68px}.login{margin:36px auto}.connection{gap:0}.badge{font-size:10px;padding:6px 8px}footer{flex-direction:column;gap:5px}.row-actions button{padding:8px 7px}.health-card .eyebrow{font-size:8px;letter-spacing:1px}}
 @media(prefers-reduced-motion:reduce){button{transition:none}}
 .countdown.word{font-size:clamp(34px,5vw,54px);letter-spacing:-2px}.brand-icon{flex-shrink:0}
+.activity-card details{border:0;margin:0;padding:0}.activity-card summary{font-size:17px;color:var(--ink);font-weight:650}.activity-card summary .badge{margin-left:8px}.history-list{list-style:none;padding:0;max-height:380px;overflow-y:auto}.history-list li{padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.history-list time{display:block;font-size:11px;color:var(--muted);margin-bottom:4px}.history-list .event-warning{color:#714e16}.history-list .event-error{color:#943e2e}#event-notice .card-heading{margin-bottom:0}#event-notifications{margin:4px 0;padding-left:20px}
 @media(max-width:360px){.brand{font-size:17px;gap:8px;white-space:nowrap}.brand-icon{width:38px;height:42px;line-height:42px}.connection .badge{font-size:9px}}
 )CSS";
 
@@ -110,6 +121,10 @@ let session = 0;
 let renderedRevision = '';
 let snapshotRequest = 0;
 let polling = false;
+let activityBoot = '';
+let activitySeen = 0;
+let historyLatest = -1;
+let eventNotifications = [];
 
 class ApiError extends Error {
   constructor(message, status = 0) { super(message); this.status = status; }
@@ -140,11 +155,12 @@ async function api(path, fields) {
 
 function validateStatus(data) {
   const states = ['idle', 'preparing', 'moving', 'active', 'returning', 'settling', 'fault'];
-  const textFields = ['timerRevision', 'scheduleRevision', 'clock', 'endsAt', 'timezone', 'timeError', 'storageError', 'deviceError', 'ip'];
+  const textFields = ['timerRevision', 'scheduleRevision', 'clock', 'endsAt', 'timezone', 'timeError', 'storageError', 'deviceError', 'ip', 'bootId'];
   if (!data || !states.includes(data.state) || !textFields.every(key => typeof data[key] === 'string') ||
       !Number.isFinite(data.remainingSeconds) || data.remainingSeconds < 0 || data.remainingSeconds > 7200 ||
       !['epoch', 'lastSync', 'rssi', 'uptimeSeconds'].every(key => Number.isFinite(data[key])) ||
       typeof data.storageReady !== 'boolean' || typeof data.otaReady !== 'boolean' ||
+      !Number.isInteger(data.activityLatestId) || data.activityLatestId < 0 || data.activityLatestId > 4294967295 ||
       !(data.nextSchedule === null || (typeof data.nextSchedule?.label === 'string' && Number.isInteger(data.nextSchedule.duration))) ||
       !Array.isArray(data.schedules) || data.schedules.length > 32 ||
       !data.schedules.every((item, index) => item.index === index && typeof item.time === 'string' &&
@@ -166,9 +182,89 @@ function setOnline(value, reason = 'Connection lost.') {
   $('connection').textContent = value ? 'Connected' : accessKey ? 'Disconnected' : 'Not connected';
   $('connection').className = value ? 'badge online' : 'badge';
   $('offline').hidden = value || !accessKey;
-  $('offline').textContent = `${reason} Values may be out of date and controls are paused. The device keeps running independently.`;
+  const offlineText = `${reason} Values may be out of date and controls are paused. The device keeps running independently; this page cannot tell whether the device lost power or the network is unavailable.`;
+  if ($('offline').textContent !== offlineText) $('offline').textContent = offlineText;
   updateControls();
   updateCountdown();
+}
+
+function renderEventNotifications() {
+  const list = $('event-notifications');
+  list.replaceChildren();
+  for (const event of eventNotifications) {
+    const item = document.createElement('li');
+    item.textContent = event.message;
+    list.append(item);
+  }
+  $('event-notice').className = eventNotifications.some(event => event.level !== 'info') ? 'notice warning' : 'notice';
+  $('event-notice').hidden = eventNotifications.length === 0;
+}
+
+function resetActivity(boot = '', baseline = 0) {
+  activityBoot = boot;
+  activitySeen = baseline;
+  historyLatest = -1;
+  eventNotifications = [];
+  renderEventNotifications();
+  $('history-list').replaceChildren();
+  $('history-count').textContent = 'Loading';
+  $('history-empty').hidden = true;
+  $('history-error').hidden = true;
+}
+
+function validateHistory(data) {
+  if (!data || typeof data.bootId !== 'string' || !Number.isInteger(data.latestId) || data.latestId < 0 ||
+      data.latestId > 4294967295 || !Array.isArray(data.events) ||
+      data.events.length !== Math.min(data.latestId, 100) ||
+      !data.events.every((event, index) => event.id === data.latestId - index &&
+        typeof event.time === 'string' && (event.time === '' || /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(event.time)) &&
+        Number.isSafeInteger(event.uptimeSeconds) && event.uptimeSeconds >= 0 &&
+        ['info', 'warning', 'error'].includes(event.level) && typeof event.notify === 'boolean' &&
+        typeof event.message === 'string' && event.message.length > 0 && event.message.length < 160)) {
+    throw new ApiError('Invalid activity history received; previously displayed history may be out of date.');
+  }
+  return data;
+}
+
+async function refreshActivity(currentSession, request) {
+  if (activityBoot !== snapshot.bootId) resetActivity(snapshot.bootId, snapshot.activityLatestId);
+  if (historyLatest === snapshot.activityLatestId) return;
+  const boot = activityBoot;
+  try {
+    const data = validateHistory(await api('/api/history'));
+    if (currentSession !== session || request !== snapshotRequest || boot !== activityBoot) return;
+    if (data.bootId !== boot || data.latestId < activitySeen) {
+      throw new ApiError('Device history changed during refresh; waiting for a fresh device status.');
+    }
+    const missed = data.events.length > 0 && data.events[data.events.length - 1].id > activitySeen + 1;
+    const alerts = data.events.filter(event => event.id > activitySeen && event.notify);
+    if (alerts.length) {
+      eventNotifications = [...alerts, ...eventNotifications].slice(0, 5);
+      renderEventNotifications();
+    }
+    activitySeen = data.latestId;
+    historyLatest = data.latestId;
+    $('history-list').replaceChildren();
+    for (const event of data.events) {
+      const item = document.createElement('li');
+      item.className = `event-${event.level}`;
+      const time = document.createElement('time');
+      time.textContent = event.time ? `${event.time} (device time)` : `Uptime ${Math.floor(event.uptimeSeconds / 3600)}h ${Math.floor(event.uptimeSeconds / 60) % 60}m ${event.uptimeSeconds % 60}s (clock not synchronized)`;
+      const description = document.createElement('span');
+      description.textContent = event.message;
+      item.append(time, description);
+      $('history-list').append(item);
+    }
+    $('history-count').textContent = `${data.events.length} / 100`;
+    $('history-empty').hidden = data.events.length !== 0;
+    $('history-error').textContent = missed ? 'Some events were overwritten while this page was disconnected. Only the latest 100 are available.' : '';
+    $('history-error').hidden = !missed;
+  } catch (error) {
+    if (currentSession !== session || request !== snapshotRequest) return;
+    if (error.status === 401) throw error;
+    $('history-error').textContent = `${error.message} History will retry on the next refresh.`;
+    $('history-error').hidden = false;
+  }
 }
 
 function updateControls() {
@@ -285,6 +381,7 @@ async function refresh(currentSession) {
   receivedAt = performance.now();
   setOnline(true);
   render();
+  await refreshActivity(currentSession, request);
 }
 
 function schedulePoll() {
@@ -358,6 +455,7 @@ function lock() {
   busy = false;
   polling = false;
   renderedRevision = '';
+  resetActivity();
   clearTimeout(pollTimer);
   closeEditor();
   $('app').hidden = true;
@@ -389,6 +487,10 @@ $('login-form').addEventListener('submit', async event => {
   } finally { $('unlock').disabled = false; }
 });
 $('lock').addEventListener('click', lock);
+$('dismiss-events').addEventListener('click', () => {
+  eventNotifications = [];
+  renderEventNotifications();
+});
 $('timer-form').addEventListener('submit', event => {
   event.preventDefault();
   mutate('/api/timer/start', {duration: $('duration').value, revision: snapshot.timerRevision});

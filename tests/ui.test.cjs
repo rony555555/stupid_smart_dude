@@ -17,18 +17,24 @@ const assets = {
   '/app.js': ['application/javascript', asset('JS')]
 };
 const accessKey = 'test-only-access-key-not-a-real-secret';
-let browser, context, page, server, base, fixture, writes, offline, loseReply;
+let browser, context, page, server, base, fixture, writes, offline, loseReply, events, historyReads, historyFailure;
 const errors = [];
 
 function newFixture() {
   return {
     state: 'idle', timerRevision: 'boot-0', scheduleRevision: 'boot-0', remainingSeconds: 0,
+    bootId: 'boot', activityLatestId: 0,
     epoch: 1792234800, clock: '2026-10-17 12:00:00', endsAt: '', timezone: 'IST-2IDT,M3.4.4/26,M10.5.0',
     lastSync: 1792234700, timeError: '', storageReady: true, storageError: '', deviceError: '',
     ip: '192.168.1.100', rssi: -52, uptimeSeconds: 3600, otaReady: true,
     nextSchedule: {label: 'Sun 18 Oct, 07:00', duration: 30},
     schedules: [{index: 0, time: '07:00', duration: 30, enabled: true}]
   };
+}
+
+function addEvent(message, notify = false, level = 'info', time = '2026-10-17 12:00:00') {
+  events.unshift({id: ++fixture.activityLatestId, time, uptimeSeconds: fixture.uptimeSeconds, message, notify, level});
+  events = events.slice(0, 100);
 }
 
 before(async () => {
@@ -45,6 +51,11 @@ before(async () => {
     if (req.headers['x-app-key'] !== accessKey) return send(401, {error: 'Incorrect access key'});
     if (offline) { req.socket.destroy(); return; }
     if (req.method === 'GET' && req.url === '/api/status') return send(200, fixture);
+    if (req.method === 'GET' && req.url === '/api/history') {
+      ++historyReads;
+      if (historyFailure) return send(503, {error: 'History temporarily unavailable'});
+      return send(200, {bootId: fixture.bootId, latestId: fixture.activityLatestId, events});
+    }
     let body = '';
     for await (const chunk of req) body += chunk;
     writes.push({url: req.url, headers: req.headers, body});
@@ -77,6 +88,7 @@ before(async () => {
       result = 'saved';
     } else return send(404, {error: 'Unknown route'});
     if (!isTimer) fixture.scheduleRevision += 'x';
+    addEvent(isTimer ? `Timer ${result}` : 'Routine changes saved to device flash.');
     if (loseReply) { offline = true; req.socket.destroy(); return; }
     send(200, {result});
   });
@@ -90,6 +102,7 @@ after(async () => {
 });
 beforeEach(async () => {
   fixture = newFixture(); writes = []; offline = false; loseReply = false; errors.length = 0;
+  events = []; historyReads = 0; historyFailure = false;
   context = await browser.newContext({viewport: {width: 390, height: 844}, isMobile: true, deviceScaleFactor: 1});
   page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
@@ -229,4 +242,88 @@ test('invalid clock, storage faults, stale data and malformed status are explici
   await page.locator('#offline').waitFor({state: 'visible'});
   await text('#offline', 'invalid status');
   assert.equal(await page.locator('#start').isDisabled(), true);
+});
+
+test('history is collapsed below health, shared between phones, and not downloaded on unchanged polls', async () => {
+  addEvent('Device booted.', false, 'info', '');
+  addEvent('Routine saved.');
+  await login();
+  assert.equal(await page.locator('#activity-widget').evaluate(node => node.open), false);
+  assert.ok(await page.locator('.activity-card').evaluate(node => node.previousElementSibling.classList.contains('health-card')));
+  assert.equal(historyReads, 1);
+  await page.locator('#activity-widget summary').click();
+  assert.deepEqual(await page.locator('#history-list li span').allTextContents(), ['Routine saved.', 'Device booted.']);
+  await text('#history-list', 'clock not synchronized');
+  const second = await context.newPage();
+  await second.goto(base); await login(second);
+  await second.locator('#activity-widget summary').click();
+  assert.deepEqual(await second.locator('#history-list li span').allTextContents(), ['Routine saved.', 'Device booted.']);
+  await page.waitForResponse(response => response.url().endsWith('/api/status'));
+  assert.equal(historyReads, 2, 'Each phone fetches once, not on every status poll');
+  addEvent('New device event.');
+  await text('#history-list', 'New device event.');
+  await text('#history-list', 'New device event.', second);
+  for (const width of [320, 390, 1280]) {
+    await page.setViewportSize({width, height: 900});
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await screenshot('activity-history');
+});
+
+test('notifications are new-event-only, dismissible, bounded and survive repeated polling without replay', async () => {
+  addEvent('Old completion before login.', true);
+  await login();
+  assert.equal(await page.locator('#event-notice').isVisible(), false);
+  addEvent('Timer completed; programmed return sequence finished.', true);
+  await text('#event-notifications', 'Timer completed');
+  await page.waitForResponse(response => response.url().endsWith('/api/status'));
+  assert.equal(await page.locator('#event-notifications li').count(), 1);
+  await page.locator('#dismiss-events').click();
+  await page.waitForResponse(response => response.url().endsWith('/api/status'));
+  assert.equal(await page.locator('#event-notice').isVisible(), false);
+  addEvent('Cancelled timer: programmed return sequence finished.', false);
+  await page.waitForFunction(() => document.querySelector('#history-list').textContent.includes('Cancelled timer'));
+  assert.equal(await page.locator('#event-notice').isVisible(), false);
+  for (let i = 0; i < 8; ++i) addEvent(`Schedule save failed ${i}`, true, 'error');
+  await text('#event-notifications', 'Schedule save failed 7');
+  assert.equal(await page.locator('#event-notifications li').count(), 5);
+  assert.equal(await page.locator('#event-notifications').textContent().then(value => value.includes('Schedule save failed 0')), false);
+  await screenshot('activity-notifications');
+  await page.locator('#lock').click(); await login();
+  assert.equal(await page.locator('#event-notice').isVisible(), false);
+});
+
+test('history resets across device reboot without replaying boot alerts', async () => {
+  await login();
+  addEvent('Schedule skipped before reboot.', true, 'warning');
+  await text('#event-notifications', 'Schedule skipped');
+  fixture.bootId = 'second-boot'; fixture.activityLatestId = 0; events = [];
+  addEvent('Schedules paused at boot.', true, 'warning', '');
+  await page.waitForFunction(() => document.querySelector('#history-list').textContent.includes('paused at boot'));
+  assert.equal(await page.locator('#event-notice').isVisible(), false);
+  assert.equal(await page.locator('#history-list li').count(), 1);
+  assert.equal(await page.locator('#history-list').textContent().then(value => value.includes('before reboot')), false);
+  addEvent('A new schedule save failed.', true, 'error');
+  await text('#event-notifications', 'new schedule save failed');
+});
+
+test('history failures are visible and retried without disabling valid controls', async () => {
+  historyFailure = true;
+  await login();
+  await text('#history-error', 'temporarily unavailable');
+  assert.equal(await page.locator('#start').isDisabled(), false);
+  historyFailure = false;
+  addEvent('History recovered.');
+  await page.waitForFunction(() => document.querySelector('#history-list').textContent.includes('History recovered'));
+  assert.equal(await page.locator('#history-error').isVisible(), false);
+});
+
+test('overwritten events are reported and only the newest 100 entries are displayed', async () => {
+  await login();
+  for (let i = 0; i < 105; ++i) addEvent(`Event ${i}`);
+  await text('#history-error', 'overwritten');
+  await page.locator('#activity-widget summary').click();
+  assert.equal(await page.locator('#history-list li').count(), 100);
+  assert.equal(await page.locator('#history-list li span').first().textContent(), 'Event 104');
+  assert.equal(await page.locator('#history-list li span').last().textContent(), 'Event 5');
 });

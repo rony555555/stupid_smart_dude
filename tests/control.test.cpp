@@ -4,6 +4,7 @@
 #include "../stupid_smart_dude/src/control/timer.h"
 #include "../stupid_smart_dude/src/web/form.h"
 #include "../stupid_smart_dude/src/data/data.h"
+#include "../stupid_smart_dude/src/activity/history.h"
 
 using namespace Control;
 
@@ -177,10 +178,62 @@ void storageTests() {
     std::puts("PASS actual data layer: migration, persistence, empty lists, save failure rollback, corruption, capacity");
 }
 
+void activityTests() {
+    Activity::History history;
+    assert(history.size() == 0 && history.latestId() == 0 && history.newest(0) == nullptr);
+    assert(!history.add(0, 0, Activity::Level::Info, false, nullptr));
+    assert(!history.add(0, 0, Activity::Level::Info, false, ""));
+    char tooLong[161];
+    memset(tooLong, 'x', 160);
+    tooLong[160] = '\0';
+    assert(!history.add(0, 0, Activity::Level::Info, false, tooLong));
+    assert(history.latestId() == 0);
+    assert(history.add(0, 10, Activity::Level::Info, false, "Boot before clock sync"));
+    assert(history.newest(0)->epoch == 0 && history.newest(0)->uptimeSeconds == 10);
+    assert(history.add(1792234800, 4294967296ULL, Activity::Level::Warning, true, "Schedules paused"));
+    assert(history.newest(0)->id == 2 && history.newest(0)->notify);
+    assert(history.newest(0)->uptimeSeconds == 4294967296ULL);
+    assert(history.newest(1)->epoch == 0);
+    for (int i = 3; i <= 100; ++i) assert(history.add(1792234000, i, Activity::Level::Info, false, "Event"));
+    assert(history.size() == 100 && history.newest(99)->id == 1 && history.newest(100) == nullptr);
+    assert(history.add(1792233900, 101, Activity::Level::Error, true, "New event after backward clock correction"));
+    assert(history.size() == 100 && history.latestId() == 101 && history.newest(99)->id == 2);
+    for (size_t i = 0; i < history.size(); ++i) assert(history.newest(i)->id == 101 - i);
+    Activity::History reboot;
+    assert(reboot.size() == 0 && reboot.latestId() == 0);
+    assert(reboot.add(0, 0, Activity::Level::Info, false, "New boot"));
+    assert(reboot.newest(0)->id == 1);
+
+    Activity::Completion completion;
+    Timer timer;
+    auto command = timer.start(1, 0);
+    completion.command(command);
+    auto tick = [&](uint32_t now) {
+        Phase before = timer.phase;
+        timer.tick(now);
+        return completion.normal(before, timer.phase);
+    };
+    assert(!tick(0) && !tick(1000) && !tick(2300));
+    assert(!tick(62300));  // Expiry is not completion: the return still has to finish.
+    assert(!tick(63700) && !tick(64719));
+    assert(tick(64720));
+    assert(!tick(64721));  // No duplicate idle-loop notifications.
+    completion.command(timer.start(1, 70000));
+    assert(!tick(70000) && !tick(71000) && !tick(72300));
+    completion.command(timer.cancel(72400));
+    assert(!tick(72400) && !tick(73800) && !tick(74820));
+    completion.command(timer.start(1, 80000));
+    assert(!tick(80000) && !tick(81000) && !tick(82300));
+    timer.fail();
+    assert(!tick(150000));
+    std::puts("PASS activity: 100-entry capacity, eviction, timestamp/uptime, ID order, reboot, completion vs cancellation/fault");
+}
+
 int main() {
     timerTests();
     inputTests();
     clockTests();
     storageTests();
+    activityTests();
     std::puts("All native tests passed.");
 }
