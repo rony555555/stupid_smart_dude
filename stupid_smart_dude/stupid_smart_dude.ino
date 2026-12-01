@@ -81,7 +81,20 @@ String version(uint32_t revision) {
     return bootId + "-" + String(revision);
 }
 
+void reportMotorFault() {
+    Motor::disable();
+    dudeTimer.fail();
+    deviceError = Motor::error();
+    Serial.println(deviceError);
+    recordEvent(deviceError, Activity::Level::Error, true);
+}
+
 void serviceDudeTimer() {
+    if (dudeTimer.phase == Control::Phase::Fault) return;
+    if (Motor::fault() != Motor::Fault::None) {
+        reportMotorFault();
+        return;
+    }
     Control::Phase before = dudeTimer.phase;
     Control::Action action = dudeTimer.tick(millis());
     bool ok = true;
@@ -93,10 +106,9 @@ void serviceDudeTimer() {
         case Control::Action::Disable: Motor::disable(); break;
         default: break;
     }
-    if (!ok) {
-        dudeTimer.fail();
-        deviceError = "Motor PWM failed; output disabled. Check hardware before restarting.";
-        recordEvent(deviceError, Activity::Level::Error);
+    if (!ok || Motor::fault() != Motor::Fault::None) {
+        reportMotorFault();
+        return;
     }
     if (before == Control::Phase::MovingOut && dudeTimer.phase == Control::Phase::Active) {
         recordEvent("Outward movement finished; countdown is active.");
@@ -237,6 +249,7 @@ void handleApi(WebRequest& request) {
             webError(request, "400 Bad Request", "Unexpected fields");
             return;
         }
+        serviceDudeTimer();
         Control::Result result = start ? dudeTimer.start(duration, millis()) : dudeTimer.cancel(millis());
         recordTimerCommand(result, duration, false);
         serviceDudeTimer();
@@ -344,6 +357,7 @@ void checkAndRunSchedules() {
         }
     }
     if (duration) {
+        serviceDudeTimer();
         Control::Result result = dudeTimer.start(duration, millis());
         recordTimerCommand(result, duration, true);
         Serial.printf("Scheduled timer: %u minutes, result %u\n", duration, static_cast<unsigned>(result));
@@ -397,6 +411,7 @@ void serviceOTA() {
 }
 
 void serviceLed() {
+    if (dudeTimer.phase != Control::Phase::Idle && dudeTimer.phase != Control::Phase::Fault) return;
     static uint32_t lastBlink = 0;
     static bool lit = false;
     uint32_t now = millis();
@@ -415,7 +430,7 @@ void serviceLed() {
 
 void setup() {
     Serial.begin(115200);
-    Motor::init(SERVO_PIN, SERVO_EN_PIN, SERVO_MIN_US, SERVO_MID_US, SERVO_MAX_US);
+    bool motorReady = Motor::init(SERVO_PIN, SERVO_EN_PIN, SERVO_MIN_US, SERVO_MID_US, SERVO_MAX_US);
     pixel.begin();
     pixel.setBrightness(100);
     pixel.clear();
@@ -434,6 +449,7 @@ void setup() {
         return;
     }
     recordEvent("Device booted; activity history starts here. Interrupted timers are not resumed.");
+    if (!motorReady) reportMotorFault();
     if (!Data.begin()) recordEvent("Schedule load failed: " + Data.getError(), Activity::Level::Error, true);
     else recordEvent("Loaded " + String(Data.getScheduleCount()) + " saved daily routines.");
     Data.printAllSchedules();

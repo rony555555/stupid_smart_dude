@@ -193,6 +193,29 @@ count down, return for 1400 ms, settle for 1020 ms, then disable. These are the
 existing movement timings, not position measurements. The UI never claims a
 sensor-verified home position.
 
+Each movement arms a **2-second cutoff** before sending movement PWM. An
+ESP-IDF timer-task callback lowers GPIO 20 independently of the Arduino main
+loop, so a blocked LED, network, logging, or PWM call in that loop cannot by
+itself keep motor power enabled indefinitely. Further movement commands do not
+extend this deadline. The cutoff remains armed until a neutral PWM write
+completes; a late stop is a fault, not successful completion. The usual neutral,
+powered countdown and movement timings are unchanged.
+
+Timeout, safety-timer setup/control failure, and PWM failure cut the enable
+output and latch a motor fault **until reboot**. Once the main loop can run
+again, it reports the fault in status, history, Serial, and device updates;
+it does not announce successful completion or automatically retry. LED
+heartbeat updates are suspended throughout preparation, movement, countdown,
+and settling, avoiding the NeoPixel driver's unbounded wait while powered.
+The LED can remain lit until the sequence ends.
+
+This is a software timer on a separate high-priority task, **not a hard
+real-time hardware power interlock**. Dispatch can be delayed if the timer
+task/CPU cannot run; it cannot protect against a total controller hang,
+failed power switch, or a servo that moves despite neutral PWM. Use an
+independent hardware cutoff where uncontrolled movement could cause harm.
+Activity history is still RAM-only and is lost when power is removed.
+
 The user-described spring returns the mechanism after loss of power. Software
 reboot and PWM/output failures must also be checked on the real mechanism.
 On detected PWM failure, the enable output is disabled and further starts are
@@ -275,6 +298,11 @@ can also be run individually in PowerShell.
 - Native C++ tests exercise the actual timer, input/form parsing, schedule-clock,
   and data-manager code. Fake Arduino/NVS adapters allow deterministic clock,
   reboot, corruption and write-failure scenarios; they do not simulate physical flash.
+- Motor tests compile the actual motor driver with fake GPIO/PWM and ESP timers.
+  They cover normal movement/countdown, independent power cutoff at 2 seconds
+  without main-loop servicing, late/blocked stops, stale callbacks, latched
+  restart rejection, and PWM/timer failures. They do not prove physical cutoff
+  timing or that GPIO 20 actually interrupts your motor's supply.
 - Browser tests serve the **actual embedded UI** with a simulated device API.
   They cover mobile/desktop layout, access-key handling, command shapes, schedule
   CRUD, two-phone conflicts, uncertain writes, unavailable time/storage, and
@@ -288,6 +316,11 @@ cancel; simultaneous routines; empty-list persistence; response during motor
 movement and slow HTTP requests; disconnect/reconnect; NTP unavailable at boot;
 actual expiry/return timings; spring return on power loss; software reboot;
 and authenticated idle-only OTA, including failed upload recovery.
+With motor power disconnected and the enable output observed using suitable
+test equipment, verify a deliberately stalled main loop during either movement
+lowers GPIO 20 at approximately 2 seconds and rejects subsequent starts until
+reboot. Verify the real power-switch circuit separately before reconnecting the
+mechanism. Host tests cannot certify this physical behavior.
 Confirm `https://stupid-smart-dude.local/api/status` without the key is rejected.
 No automatic deployment or physical actuation is part of the host tests.
 
