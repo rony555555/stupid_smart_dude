@@ -13,19 +13,24 @@ NTP after boot.
    and a **different random OTA password of at least 16 characters**. Use a password
    manager. Share the app key privately with your spouse; it grants full app access.
    Credentials are never printed by the app.
-3. Open [the sketch](stupid_smart_dude/stupid_smart_dude.ino) in Arduino IDE.
+3. Generate the local HTTPS certificate once with `powershell -ExecutionPolicy Bypass -File .\tools\generate-tls.ps1`
+   (requires OpenSSL on PATH). This creates gitignored `certificates/` and
+   `stupid_smart_dude/tls_secrets.h`. If they already exist, keep them.
+   Install and trust `certificates/stupid-smart-dude-ca.cer` on both phones
+   using the instructions below.
+4. Open [the sketch](stupid_smart_dude/stupid_smart_dude.ino) in Arduino IDE.
    Select **ESP32S3 Dev Module**, with the flash size matching your actual board
    and an OTA-capable partition scheme. The firmware is build-tested with
    **Arduino ESP32 core 3.3.3**, the default partition, and **Adafruit NeoPixel**.
    The default build assumes 4 MB flash; verify your module rather than guessing.
-4. Upload over USB for initial setup. The existing wiring/calibration is retained:
+5. Upload over USB for initial setup. The existing wiring/calibration is retained:
    servo signal GPIO 17, active-high enable GPIO 20, NeoPixel GPIO 48;
    clockwise/neutral/counterclockwise PWM is 1350/1500/1650 microseconds.
    Confirm this against your board and mechanism before operating it.
-5. At 115200 baud, Serial Monitor prints `Web app: http://<device IP>`.
-   Open that address from either phone on the same home network.
-   `http://stupid-smart-dude.local` also works on networks supporting mDNS.
-6. Enter the app access key. It stays only in the page's memory; reloading the
+6. At 115200 baud, Serial Monitor prints `Web app: https://stupid-smart-dude.local`.
+   Open that address from either phone on the same home network. mDNS must work
+   between the phone and the ESP32. HTTP port 80 is not served or redirected.
+7. Enter the app access key. It stays only in the page's memory; reloading the
    page or selecting **Lock** requires entering it again.
 
 Without a configured secrets file, the sketch still compiles, but **does not
@@ -38,17 +43,65 @@ may not be able to reach the ESP32.
 
 ### Local network security
 
-This first version uses **HTTP, not HTTPS**. The access key authenticates API
-requests but does not encrypt the local connection. Use only a trusted WPA2/WPA3
-home network, preferably separating untrusted/guest devices. Do not open router
-ports to the ESP32, its web app, or OTA.
+The device serves **HTTPS on port 443** using ESP-IDF's HTTPS server. The app
+access key still authenticates every API request; TLS encrypts the connection.
+Use `https://stupid-smart-dude.local` after trusting your generated local CA.
+For the requested remote access, forward only external TCP 51743 to internal TCP 443 as described below. Never forward OTA.
 
 Every API request requires `X-App-Key`. Mutations use POST, strict field
 validation, a revision token, and a body limit of 256 bytes. Foreign browser
 origins are rejected, CORS is not enabled, and accepted Host values are the
-device IP and `stupid-smart-dude.local` (optionally with `:80`). The native ESP-IDF
-HTTP server also bounds headers/URIs, uses four client sockets with LRU eviction,
-and has two-second socket timeouts. The access key is not a URL parameter or cookie.
+device IP, `stupid-smart-dude.local`, and the generated `TLS_PUBLIC_HOST`
+(default `sdude555.servehttp.com`), optionally with `:443`. The public hostname
+also accepts `:51743` for router forwarding, with that exact port required in
+the Origin. Other ports and local hostnames on port 51743 are rejected. Origins must
+use HTTPS and match the request host, treating explicit port 443 as equivalent
+to the default port. The server uses four client sockets with LRU eviction,
+two-second socket timeouts, and a five-second TLS handshake timeout. The HTTPS
+server retains its default 10 KB task stack. TLS uses additional RAM; verify
+simultaneous use from both phones on the device. The access key is not a URL
+parameter or cookie. ArduinoOTA remains a separate password-protected service.
+
+### Trusting and renewing the HTTPS certificate
+
+Only transfer `certificates/stupid-smart-dude-ca.cer` to your phones. This is
+public. Never transfer `ca-key.pem`, `server-key.pem`, or `tls_secrets.h` to them
+or commit those files. Protect the certificate directory and its backups: the CA
+private key can issue certificates trusted by devices where you install this CA.
+This workspace is on Google Drive, so Git exclusions do not prevent cloud sync.
+
+- **iPhone/iPad:** install the certificate profile, then open Settings > General >
+  About > Certificate Trust Settings and enable full trust for **Stupid Smart
+  Dude Local CA**. See [Apple's instructions](https://support.apple.com/en-us/102390).
+- **Android:** use Settings to install a **CA certificate**, selecting the `.cer`
+  file. Menu names vary by phone; see [Google's instructions](https://support.google.com/pixelphone/answer/2844832?hl=en).
+
+The generated server certificate is valid for 365 days and the local CA for ten
+years. Before the server certificate expires, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\generate-tls.ps1 -Renew
+```
+
+Then rebuild and upload while the motor is idle. Renewal reuses the existing CA,
+so phones do not need a new trust installation. Keep a secure backup of the CA
+key and certificate. A fresh CA requires updating trust on every phone. Missing
+TLS credentials cause a clear compile error; there is no fallback to HTTP.
+
+The default certificate covers both `stupid-smart-dude.local` and
+`sdude555.servehttp.com`. The generator accepts `-PublicHostname` to change the
+public hostname; this also sets the firmware allowlist entry. Pass that option
+on future renewals if you change it from the default. For access by IP, reserve
+an address in your router, then run the generator with `-Renew -DeviceIP 192.168.1.50`
+(substitute the reserved address) and rebuild/upload. This includes both the
+hostname and the IP in the certificate. Repeat `-DeviceIP` during future renewals
+if IP access is needed. Changing IP addresses without reissuing causes certificate
+name errors; use the hostname instead. Do not bypass browser certificate warnings.
+
+After uploading, verify both phones can load the page without certificate warnings,
+log in, read status/history, and edit a schedule. Check a one-minute timer, Wi-Fi
+reconnection, and OTA while idle. These hardware checks cannot be replaced by a
+successful compile or the host test suite.
 
 Earlier project versions contained Wi-Fi credentials in source. Removing them
 from current files does **not** remove them from Git history or old firmware:
@@ -199,7 +252,8 @@ With Arduino CLI on PATH and the ESP32 board package/NeoPixel library installed:
 arduino-cli compile --fqbn esp32:esp32:esp32s3 .\stupid_smart_dude
 ```
 
-No extra firmware web/JSON libraries or filesystem upload are needed.
+No extra firmware web/JSON libraries or filesystem upload are needed. The generated
+`tls_secrets.h` must exist before compiling, including builds without app secrets.
 [ui.h](stupid_smart_dude/src/web/ui.h) embeds the HTML, CSS, and JavaScript in
 program flash. Building without secrets validates the same implementation, but
 produces the setup-required, non-operating firmware described above.
@@ -234,37 +288,38 @@ cancel; simultaneous routines; empty-list persistence; response during motor
 movement and slow HTTP requests; disconnect/reconnect; NTP unavailable at boot;
 actual expiry/return timings; spring return on power loss; software reboot;
 and authenticated idle-only OTA, including failed upload recovery.
-Confirm `http://<IP>/api/status` without the key is rejected.
+Confirm `https://stupid-smart-dude.local/api/status` without the key is rejected.
 No automatic deployment or physical actuation is part of the host tests.
 
-## Remote access later
+## Remote access with router DDNS
 
-**Recommended: Tailscale on both phones plus a compatible always-on home gateway.**
-The ESP32 does not run Tailscale itself. Use a compatible router, NAS, PC, or small
-computer as a subnet router; advertise only the ESP32's address if possible and
-restrict access to its HTTP port for your two identities. Then open the same
-device IP from your phone over cellular. mDNS names generally do not cross the
-VPN. No inbound router port forwarding is needed.
+The firmware supports both addresses with the same app access key:
 
-[Tailscale Personal](https://tailscale.com/docs/account/manage-plans/free-plans-discounts)
-currently includes six free users, enough for two people. Hardware and electricity
-are separate. Verify current limits before setup.
-[Subnet-router documentation](https://tailscale.com/docs/features/subnet-routers)
-explains the gateway configuration. The VPN encrypts the phone-to-gateway path;
-the gateway-to-ESP32 LAN hop remains HTTP.
+- Local Wi-Fi: `https://stupid-smart-dude.local`
+- Remote: `https://sdude555.servehttp.com:51743`
 
-Other options:
+The generated certificate covers both names and is signed by your existing local
+CA. Phones already trusting `certificates/stupid-smart-dude-ca.cer` do not need
+to reinstall it. New phones must trust it before using either address. This is
+not a publicly trusted certificate.
 
-| Option | Main trade-off |
-| --- | --- |
-| WireGuard on a compatible home router | Free software, but more networking setup; CGNAT/public-IP availability can matter |
-| Cloudflare Tunnel **with Access** | Browser login without a VPN app; needs a gateway and normally a domain; configure both user identities and protect every API path |
-| Rented VPS | Recurring cost, patching and authentication responsibility; still needs a secure connection back to the device |
-| Outbound IoT backend | Can avoid a home gateway, but requires additional firmware/backend design and provider-dependent costs |
+Keep No-IP DDNS updates on the router. No DDNS credentials belong in the ESP.
+Verify the No-IP hostname resolves to your current public IPv4. Reserve the ESP's
+LAN address, upload this firmware while idle, then forward external **TCP 51743**
+to that reserved address on **TCP 443**. Do not forward port 80 or OTA port 3232,
+or enable DMZ. The router rule is configured manually, not by this firmware.
 
-Remote access is **not configured by this change**. A custom-domain reverse proxy
-would also require a deliberate update to the app's Host/Origin allowlist and
-end-to-end authentication tests; do not bypass those checks to make it work.
-GitHub Pages can host static files but does not provide a secure route into your
-home network. Test over cellular for both authorized users, reject unauthorized
-access, and verify revocation before enabling remote control.
+Test local access first, then disable phone Wi-Fi and test the public hostname
+using cellular. Check login, status, and schedule operations on both addresses.
+Accessing the public hostname from home may require router NAT loopback; the
+local hostname remains available without it. HTTPS Origins must match the
+request Host; cross-origin calls between the two addresses are still rejected.
+
+Direct forwarding exposes the ESP's HTTPS service to internet traffic, including
+unauthenticated connections. TLS and the app key do not prevent connection
+exhaustion. Keep firmware maintained and never expose OTA. A VPN gateway remains
+an alternative if direct exposure is no longer desired.
+
+Renew before certificate expiry using `tools/generate-tls.ps1 -Renew`, then
+rebuild and upload. Both default hostnames are retained during renewal. No-IP
+free hostnames also require periodic account confirmation independently of TLS.

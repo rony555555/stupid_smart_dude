@@ -1,6 +1,12 @@
 #include "web.h"
 #include "ui.h"
 #include <WiFi.h>
+#include <esp_https_server.h>
+#if __has_include("../../tls_secrets.h")
+#include "../../tls_secrets.h"
+#else
+#error "HTTPS certificate missing: run tools/generate-tls.ps1 before building."
+#endif
 
 WebApp Web;
 
@@ -77,13 +83,22 @@ esp_err_t WebApp::serveApi(httpd_req_t* request) {
     if (!header(request, "Host", host, sizeof(host))) return reject(request, "403 Forbidden", "Invalid host");
     String hostname = host;
     hostname.toLowerCase();
-    if (hostname.endsWith(":80")) hostname.remove(hostname.length() - 3);
-    if (hostname != WiFi.localIP().toString() && hostname != "stupid-smart-dude.local") {
-        return reject(request, "403 Forbidden", "Use the device IP or stupid-smart-dude.local");
+    // Keep the forwarded authority intact: its Origin must include port 51743.
+    const bool forwardedPublic = hostname == String(TLS_PUBLIC_HOST) + ":51743";
+    if (!forwardedPublic && hostname.endsWith(":443")) hostname.remove(hostname.length() - 4);
+    if (hostname != WiFi.localIP().toString() && hostname != "stupid-smart-dude.local" &&
+        hostname != TLS_PUBLIC_HOST && !forwardedPublic) {
+        return reject(request, "403 Forbidden", "Use the configured public hostname, local hostname or device IP");
     }
-    if (httpd_req_get_hdr_value_len(request, "Origin") > 0 &&
-        (!header(request, "Origin", origin, sizeof(origin)) || String(origin) != "http://" + String(host))) {
-        return reject(request, "403 Forbidden", "Cross-origin requests are not allowed");
+    if (httpd_req_get_hdr_value_len(request, "Origin") > 0) {
+        if (!header(request, "Origin", origin, sizeof(origin))) {
+            return reject(request, "403 Forbidden", "Cross-origin requests are not allowed");
+        }
+        String expectedOrigin = "https://" + hostname;
+        if (String(origin) != expectedOrigin &&
+            (forwardedPublic || String(origin) != expectedOrigin + ":443")) {
+            return reject(request, "403 Forbidden", "Cross-origin requests are not allowed");
+        }
     }
     if (!header(request, "X-App-Key", key, sizeof(key))) return reject(request, "401 Unauthorized", "Access key required");
     size_t expected = strlen(app->accessKey);
@@ -143,15 +158,21 @@ bool WebApp::begin(const char* key, Handler callback) {
         completed = nullptr;
         return false;
     }
-    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.stack_size = 6144;
-    config.max_uri_handlers = 5;
-    config.max_open_sockets = 4;
-    config.lru_purge_enable = true;
-    config.recv_wait_timeout = 2;
-    config.send_wait_timeout = 2;
-    config.uri_match_fn = httpd_uri_match_wildcard;
-    esp_err_t result = httpd_start(&server, &config);
+    httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
+    config.httpd.max_uri_handlers = 5;
+    config.httpd.max_open_sockets = 4;
+    config.httpd.lru_purge_enable = true;
+    config.httpd.recv_wait_timeout = 2;
+    config.httpd.send_wait_timeout = 2;
+    config.httpd.uri_match_fn = httpd_uri_match_wildcard;
+    config.port_secure = 443;
+    config.transport_mode = HTTPD_SSL_TRANSPORT_SECURE;
+    config.tls_handshake_timeout_ms = 5000;
+    config.servercert = reinterpret_cast<const uint8_t*>(TLS_SERVER_CERT);
+    config.servercert_len = sizeof(TLS_SERVER_CERT);
+    config.prvtkey_pem = reinterpret_cast<const uint8_t*>(TLS_SERVER_KEY);
+    config.prvtkey_len = sizeof(TLS_SERVER_KEY);
+    esp_err_t result = httpd_ssl_start(&server, &config);
     if (result == ESP_OK) {
         const char* assets[] = {"/", "/app.css", "/app.js"};
         for (const char* path : assets) {
@@ -174,7 +195,7 @@ bool WebApp::begin(const char* key, Handler callback) {
     }
     if (result != ESP_OK) {
         Serial.printf("Web server initialization failed: %s\n", esp_err_to_name(result));
-        if (server) httpd_stop(server);
+        if (server) httpd_ssl_stop(server);
         server = nullptr;
         vQueueDelete(requests);
         vSemaphoreDelete(completed);
@@ -182,7 +203,7 @@ bool WebApp::begin(const char* key, Handler callback) {
         completed = nullptr;
         return false;
     }
-    Serial.println("Local web server ready on port 80");
+    Serial.println("Local HTTPS server ready on port 443");
     return true;
 }
 

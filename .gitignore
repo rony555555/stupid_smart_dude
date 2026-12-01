@@ -6,3 +6,6 @@
 .pio/
 stupid_smart_dude/secrets.h
 build/
+
+certificates/
+stupid_smart_dude/tls_secrets.h

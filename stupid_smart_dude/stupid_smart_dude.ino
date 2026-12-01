@@ -359,13 +359,14 @@ void maintainWiFi() {
     bool online = WiFi.status() == WL_CONNECTED;
     if (online && !connected) {
         recordEvent("Device connected to home Wi-Fi.");
-        Serial.print("Web app: http://");
+        Serial.println("Web app: https://stupid-smart-dude.local");
+        Serial.print("Device IP (HTTPS by IP requires a matching certificate): ");
         Serial.println(WiFi.localIP());
         mdnsStarted = MDNS.begin(HOSTNAME);
         if (mdnsStarted) {
-            MDNS.addService("http", "tcp", 80);
+            MDNS.addService("https", "tcp", 443);
             MDNS.enableArduino(3232, true);
-        } else Serial.println("mDNS failed; use the printed IP address");
+        } else Serial.println("mDNS failed; access by printed IP requires that IP in the TLS certificate");
     }
     if (!online && connected) {
         recordEvent("Device lost its Wi-Fi connection.", Activity::Level::Warning);
